@@ -6,7 +6,7 @@
 
 ![Скриншот страницы](preview.png)
 
-![тип](https://img.shields.io/badge/HID-04d9%3Aa052-3ddc97)
+![тип](https://img.shields.io/badge/HID-04d9%3Aa052-7bc4c4)
 
 ## Что показывает
 

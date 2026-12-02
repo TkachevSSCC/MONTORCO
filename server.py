@@ -39,6 +39,7 @@ DEVICE_RETENTION_SECONDS = 72 * 60 * 60
 STALE_AFTER = 20.0        # секунд без пакетов -> датчик считается потерянным
 SCAN_EVERY = 4.0          # период поиска новых датчиков
 REMOTE_STALE_AFTER = 20.0
+REMOTE_VALUE_STALE_AFTER = 10 * 60.0
 
 CODE_CO2 = 0x50
 CODE_TEMP = 0x42
@@ -146,6 +147,16 @@ class HistoryStore:
             last = len(rows) - 1
             indices = {round(i * last / (max_points - 1)) for i in range(max_points)}
             rows = [row for index, row in enumerate(rows) if index in indices]
+        return [[row[0], row[1], row[2]] for row in rows]
+
+    def load_prefix(self, prefix: str) -> list[list[float | int | None]]:
+        cutoff = time.time() - HISTORY_SECONDS
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT timestamp, co2, temp FROM readings "
+                "WHERE sensor_id LIKE ? AND timestamp >= ? ORDER BY timestamp",
+                (f"{prefix}%", cutoff),
+            ).fetchall()
         return [[row[0], row[1], row[2]] for row in rows]
 
     def append(self, sensor_id: str, point: list) -> None:
@@ -504,24 +515,111 @@ def remote_stream_key(sensor_id: str, temp: float | None, history: list[list]) -
     return variants[0]
 
 
-def remote_snapshot(item: dict) -> dict:
-    online = time.time() - item["received_at"] <= REMOTE_STALE_AFTER
-    co2 = item["co2"]
+def named_3307_stream(sensor_id: str, names: dict[str, str]) -> str | None:
+    prefix = f"remote:{sensor_id}#t"
+    for key, name in names.items():
+        if key.startswith(prefix) and "3307" in name:
+            return key.removeprefix("remote:")
+    return None
+
+
+def split_3307_snapshots(item: dict, names: dict[str, str]) -> list[dict]:
+    """Показывает разные потоки одного HID-идентификатора отдельно на сайте."""
+    groups: dict[int, list[list]] = {}
+    for point in item["history"]:
+        bucket = remote_temp_bucket(point[2])
+        if bucket is not None:
+            groups.setdefault(bucket, []).append(point)
+    if len(groups) < 2:
+        return [remote_snapshot(item)]
+
+    base_id = item["sensor_id"].split("#t", 1)[0]
+    base_is_3307 = any(
+        key.startswith(f"remote:{base_id}#t") and "3307" in name
+        for key, name in names.items()
+    )
+    named_buckets = {
+        int(key.rsplit("#t", 1)[1])
+        for key in names
+        if key.startswith(f"remote:{base_id}#t") and "3307" in names[key]
+    }
+    excluded_buckets = {
+        int(key.rsplit("#t", 1)[1])
+        for key in names
+        if key.startswith(f"remote:{base_id}#t") and "3312" in names[key]
+    }
+    if named_buckets or excluded_buckets:
+        groups = {bucket: history for bucket, history in groups.items()
+                  if bucket not in excluded_buckets}
+    groups = {
+        bucket: history for bucket, history in groups.items()
+        if history and time.time() - history[-1][0] <= REMOTE_VALUE_STALE_AFTER
+    }
+    snapshots = []
+    for bucket, history in sorted(groups.items()):
+        stream_name = names.get(f"remote:{base_id}#t{bucket}")
+        if not stream_name:
+            stream_name = "CO₂ НГУ 3307" if base_is_3307 else item["meta"].get("name") or "CO₂ датчик"
+        stream_name = stream_name.replace("CO₂  ", "CO₂ ")
+        stream = {**item, "sensor_id": f"{base_id}#t{bucket}",
+                  "co2": history[-1][1], "temp": history[-1][2],
+                  "history": history,
+                  "meta": {**item["meta"],
+                           "name": f"{stream_name} · поток {bucket} °C"}}
+        snapshots.append(remote_snapshot(stream))
+    return snapshots
+
+
+def is_3307_sensor(item: dict, custom_name: str | None = None) -> bool:
+    name = str(item.get("meta", {}).get("name", ""))
+    return "3307" in name or "3307" in str(custom_name or "")
+
+
+def is_named_remote_sensor(item: dict, custom_name: str | None = None) -> bool:
+    name = str(custom_name or item.get("meta", {}).get("name", "")).strip()
+    return bool(name) and not name.startswith("CO₂ датчик ")
+
+
+def split_metric_history(history: list, metric: str) -> list:
+    index = 1 if metric == "co2" else 2
+    return [[point[0], point[index], None] for point in history if point[index] is not None]
+
+
+def remote_snapshot(item: dict, metric: str | None = None) -> dict:
+    received_online = time.time() - item["received_at"] <= REMOTE_STALE_AFTER
+    value_updated_at = item.get("value_updated_at", item["received_at"])
+    value_online = time.time() - value_updated_at <= REMOTE_VALUE_STALE_AFTER
+    online = received_online and value_online
+    co2 = item["co2"] if metric != "temp" else None
+    temp = item["temp"] if metric != "co2" else None
     verdict_code, verdict = classify(co2)
+    sensor_id = item["sensor_id"]
+    meta = item["meta"]
+    history = item["history"]
+    if metric:
+        sensor_id = f"{sensor_id}:{metric}"
+        meta = {
+            **meta,
+            "name": f"{meta.get('name', 'CO₂ датчик')} · {'CO₂' if metric == 'co2' else 'температура'}",
+            "metric": metric,
+        }
+        history = split_metric_history(history, metric)
     return {
-        "id": f"remote:{item['sensor_id']}",
-        "meta": item["meta"],
+        "id": f"remote:{sensor_id}",
+        "meta": meta,
         "online": online,
-        "error": None if online else "удалённый агент не отвечает",
-        "encoding": item["encoding"], "co2": co2, "temp": item["temp"],
+        "error": (None if online else
+                  "показания не меняются" if received_online else
+                  "удалённый агент не отвечает"),
+        "encoding": item["encoding"], "co2": co2, "temp": temp,
         "verdict": verdict, "verdict_code": verdict_code,
         "last_update": item["sent_at"], "packets": item["packets"],
         "skipped": item["skipped"], "interval": item["interval"],
         "last_packet": item["last_packet"],
         "stats": {"co2_min": co2, "co2_max": co2, "co2_avg": co2,
                    "samples": 1 if co2 is not None else 0,
-                   "temp_min": item["temp"], "temp_max": item["temp"]},
-        "history": item["history"][-600:],
+                   "temp_min": temp, "temp_max": temp},
+        "history": history[-600:],
     }
 
 
@@ -543,6 +641,79 @@ def disambiguate_sensor_names(sensors: list[dict]) -> list[dict]:
     return result
 
 
+def physical_sensor_key(sensor: dict) -> str:
+    """Возвращает ключ физического прибора для потоков, показанных отдельно."""
+    if "#t" in sensor["id"]:
+        base_id = sensor["id"].split("#t", 1)[0]
+        name = str(sensor.get("meta", {}).get("name") or "")
+        for model in ("3307", "3312", "3318"):
+            if model in name:
+                return f"{base_id}#{model}"
+        return base_id
+    name = str(sensor.get("meta", {}).get("name") or "").strip()
+    name = name.split(" · поток", 1)[0].strip()
+    if " · " in name and "#T" in name.rsplit(" · ", 1)[1].upper():
+        name = name.rsplit(" · ", 1)[0].strip()
+    return name or sensor["id"].split("#t", 1)[0]
+
+
+def merge_physical_sensors(sensors: list[dict]) -> list[dict]:
+    """Объединяет несколько потоков одного удалённого физического прибора."""
+    groups: dict[str, list[dict]] = {}
+    result: list[dict] = []
+    for sensor in sensors:
+        if sensor["id"].startswith("remote:") and "#t" in sensor["id"]:
+            groups.setdefault(physical_sensor_key(sensor), []).append(sensor)
+        else:
+            result.append(sensor)
+
+    for key, streams in groups.items():
+        if len(streams) == 1:
+            result.append(streams[0])
+            continue
+        if key.endswith("#3307"):
+            result.extend(streams)
+            continue
+        latest = max(streams, key=lambda sensor: sensor.get("last_update") or 0)
+        history = sorted(
+            (point for sensor in streams for point in sensor.get("history", [])),
+            key=lambda point: point[0],
+        )
+        co2_points = [point for point in history if point[1] is not None]
+        temp_points = [point for point in history if point[2] is not None]
+        co2_values = [point[1] for point in co2_points]
+        temp_values = [point[2] for point in temp_points]
+        co2 = co2_points[-1][1] if co2_points else None
+        temp = temp_points[-1][2] if temp_points else None
+        verdict_code, verdict = classify(co2)
+        name = latest["meta"].get("name", "CO₂ датчик")
+        name = name.split(" · поток", 1)[0].strip()
+        measurement_at = history[-1][0] if history else 0
+        measurement_online = bool(measurement_at and time.time() - measurement_at <= REMOTE_VALUE_STALE_AFTER)
+        merged = {
+            **latest,
+            "id": f"remote:{key.removeprefix('remote:')}",
+            "meta": {**latest["meta"], "name": name},
+            "co2": co2,
+            "temp": temp,
+            "online": latest["online"] and measurement_online,
+            "error": None if latest["online"] and measurement_online else "показания не меняются",
+            "verdict": verdict,
+            "verdict_code": verdict_code,
+            "stats": {
+                "co2_min": min(co2_values) if co2_values else None,
+                "co2_max": max(co2_values) if co2_values else None,
+                "co2_avg": round(sum(co2_values) / len(co2_values)) if co2_values else None,
+                "samples": len(co2_values),
+                "temp_min": min(temp_values) if temp_values else None,
+                "temp_max": max(temp_values) if temp_values else None,
+            },
+            "history": history[-600:],
+        }
+        result.append(merged)
+    return result
+
+
 manager = SensorManager()
 manager.start()
 
@@ -560,18 +731,33 @@ def api_state() -> dict:
             del remote_readings[sensor_id]
         for sensor_id in expired:
             history_store.delete_sensor(f"remote:{sensor_id}")
-        remote = [remote_snapshot(item) for item in remote_readings.values()]
+        remote = []
+        custom_names = history_store.sensor_names()
+        for item in remote_readings.values():
+            custom_name = custom_names.get(f"remote:{item['sensor_id']}")
+            if custom_name:
+                item = {**item, "meta": {**item["meta"], "name": custom_name}}
+            remote.append(remote_snapshot(item))
     sensors = local["sensors"] + remote
     custom_names = history_store.sensor_names()
     for sensor in sensors:
-        if sensor["id"] in custom_names:
+        if sensor["id"] in custom_names and not (
+            "3307" in sensor["meta"].get("name", "") and "#t" in sensor["id"]
+        ):
             sensor["meta"] = {**sensor["meta"], "name": custom_names[sensor["id"]]}
     sensors = disambiguate_sensor_names(sensors)
     sensors.sort(key=lambda sensor: (not sensor["online"], sensor["meta"]["product"]))
+    physical = {}
+    for sensor in sensors:
+        key = physical_sensor_key(sensor)
+        current = physical.get(key)
+        if current is None or sensor["online"]:
+            physical[key] = sensor["online"]
     return {
         "time": time.time(),
-        "count": len(sensors),
-        "online": sum(1 for sensor in sensors if sensor["online"]),
+        "count": len(physical),
+        "online": sum(1 for online in physical.values() if online),
+        "stream_count": len(remote) + len(local["sensors"]),
         "sensors": sensors,
     }
 
@@ -590,9 +776,33 @@ def rename_sensor(rename: SensorRename) -> dict:
 
 @app.get("/api/history")
 def api_history(sensor_id: str) -> dict:
+    metric = None
+    base_sensor_id = sensor_id
+    if sensor_id.endswith(":co2"):
+        metric = "co2"
+        base_sensor_id = sensor_id[:-4]
+    elif sensor_id.endswith(":temp"):
+        metric = "temp"
+        base_sensor_id = sensor_id[:-5]
+    if metric and base_sensor_id.startswith("remote:"):
+        history = split_metric_history(history_store.load(base_sensor_id), metric)
+    elif base_sensor_id.startswith("remote:") and "#t" in base_sensor_id:
+        stream = base_sensor_id.rsplit("#t", 1)
+        try:
+            bucket = int(stream[1])
+        except ValueError:
+            history = history_store.load(sensor_id, max_points=5400)
+        else:
+            history = [point for point in history_store.load_prefix(f"{stream[0]}#t")
+                       if remote_temp_bucket(point[2]) == bucket]
+    elif base_sensor_id.startswith("remote:") and "#" in base_sensor_id:
+        physical_id = base_sensor_id.rsplit("#", 1)[0]
+        history = history_store.load_prefix(f"{physical_id}#")
+    else:
+        history = history_store.load(sensor_id, max_points=5400)
     return {
         "sensor_id": sensor_id,
-        "history": history_store.load(sensor_id, max_points=5400),
+        "history": history[-5400:],
     }
 
 
@@ -606,13 +816,42 @@ def remote_reading(reading: RemoteReading) -> dict:
             del remote_readings[sensor_id]
         for sensor_id in expired:
             history_store.delete_sensor(f"remote:{sensor_id}")
-        item = remote_readings.get(reading.sensor_id)
-        history = item["history"] if item else history_store.load(f"remote:{reading.sensor_id}")
-        stream_id = remote_stream_key(reading.sensor_id, reading.temp, history)
+        names = history_store.sensor_names()
+        has_named_3307 = any(
+            key.startswith(f"remote:{reading.sensor_id}#t") and "3307" in name
+            for key, name in names.items()
+        )
+        if has_named_3307 and remote_temp_bucket(reading.temp) is not None:
+            stream_id = f"{reading.sensor_id}#t{remote_temp_bucket(reading.temp)}"
+        else:
+            stream_id = reading.sensor_id
+        history = history_store.load(f"remote:{stream_id}")
+        if stream_id == reading.sensor_id:
+            stream_id = remote_stream_key(reading.sensor_id, reading.temp, history)
         item = remote_readings.get(stream_id)
+        history = item["history"] if item else history_store.load(f"remote:{stream_id}")
         if item:
             history = item["history"]
-        if reading.co2 is not None and (not history or now - history[-1][0] >= 1):
+        previous = item or {}
+        named_history = []
+        for named_id, name in names.items():
+            if (named_id.startswith(f"remote:{reading.sensor_id}#t")
+                    and "3312" in name):
+                named_history.extend(history_store.load(named_id))
+        if not item and named_history:
+            history = sorted(named_history, key=lambda point: point[0])
+        if not item and history:
+            previous = {"co2": history[-1][1], "temp": history[-1][2]}
+        value_changed = (not history and not item) or (
+            reading.co2 != previous.get("co2") or reading.temp != previous.get("temp")
+        )
+        value_updated_at = (
+            now if value_changed else
+            item.get("value_updated_at",
+                     max((point[0] for point in named_history), default=history[-1][0] if history else now))
+        )
+        if (reading.co2 is not None and value_changed
+                and (not history or now - history[-1][0] >= 1)):
             point = [reading.sent_at or now, reading.co2, reading.temp]
             history = (history + [point])[-MAX_POINTS:]
             history_store.append(f"remote:{stream_id}", point)
@@ -629,6 +868,7 @@ def remote_reading(reading: RemoteReading) -> dict:
             "skipped": reading.skipped, "interval": reading.interval,
             "last_packet": reading.last_packet, "sent_at": reading.sent_at or now,
             "received_at": now, "history": history,
+            "value_updated_at": value_updated_at,
         }
         if reading.legacy_sensor_id:
             bucket = remote_temp_bucket(reading.temp)

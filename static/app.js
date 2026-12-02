@@ -7,6 +7,8 @@
   const el = {
     conn: $("conn"),
     co2: $("co2-value"),
+    readingLabel: $("reading-label"),
+    readingUnit: $("reading-unit"),
     temp: $("temp-value"),
     interval: $("interval-value"),
     packets: $("packets-value"),
@@ -15,22 +17,20 @@
     deviceName: $("device-name"),
     deviceSerial: $("device-serial"),
     deviceLink: $("device-link"),
-    deviceCoordinates: $("device-coordinates"),
     sensorPicker: $("sensor-picker"),
     gaugeMarker: $("gauge-marker"),
     gaugeNote: $("gauge-note"),
+    alertsCard: $("alerts-card"),
+    alerts: $("alerts"),
     chart: $("chart"),
     chartNote: $("chart-note"),
     chartStats: $("chart-stats"),
+    chartLabel: $("chart-label"),
     chartEmpty: $("chart-empty"),
     periodButtons: document.querySelectorAll(".period-button"),
     sensors: $("sensors"),
     sensorsHeading: document.querySelector("#sensors").previousElementSibling.querySelector("h2"),
     sensorsNote: $("sensors-note"),
-    telemetry: $("telemetry"),
-    floorMap: document.querySelector("[data-floor-map]"),
-    floorPlan: document.querySelector("[data-floor-plan]"),
-    floorCaption: document.querySelector("[data-floor-caption]"),
   };
 
   let state = null;
@@ -40,65 +40,20 @@
   let chartHistory = [];
   let historySensorId = null;
   let chartPeriod = 259200;
-
-  const floorPlans = {
-    0: {
-      label: "Цоколь",
-      image: "https://www.nsu.ru/upload/iblock/9c7/NSU_Plan_Education_0_level.jpg",
-    },
-    1: {
-      label: "1 этаж",
-      image: "https://www.nsu.ru/upload/iblock/942/NSU_Plan_Education_1_level.jpg",
-    },
-    2: {
-      label: "2 этаж",
-      image: "https://www.nsu.ru/upload/iblock/e89/0mjdhn3sl8kpicqts022lk1vvn1hi8t1/NSU_Plan_Education_2_level.png",
-    },
-    3: {
-      label: "3 этаж",
-      image: "https://www.nsu.ru/upload/iblock/1f0/tirowyyi6kwsss0ogz7mj4uhah27fa9p/NSU_Plan_Education_3_level.png",
-    },
-    4: {
-      label: "4 этаж",
-      image: "https://www.nsu.ru/upload/iblock/2ee/diogikb3fzuyjbl5of9mz1ahlatnre4e/NSU_Plan_Education_4_level_%D1%84%D0%BE%D1%82%D0%BE%D1%88%D0%BE%D0%BF.png",
-    },
-    5: {
-      label: "5 этаж",
-      image: "https://www.nsu.ru/upload/iblock/311/NSU_Plan_Education_5_level.jpg",
-    },
-  };
+  const alertStarted = new Map();
+  const alertDismissed = new Set();
+  const ALERT_TTL_MS = 60 * 1000;
 
   // ───────────────────────── форматирование ─────────────────────────
   const nf = new Intl.NumberFormat("ru-RU");
 
   const fmtInt = (v) => (v === null || v === undefined ? "—" : nf.format(Math.round(v)));
   const fmtTemp = (v) => (v === null || v === undefined ? "—" : `${v.toFixed(1)} °C`);
+  const fmtMetric = (v, temperature) => temperature
+    ? (v === null || v === undefined ? "—" : `${v.toFixed(1)} °C`)
+    : fmtInt(v);
   const fmtSec = (v) => (v === null || v === undefined ? "—" : `${v.toFixed(1)} с`);
   const periodLabel = (seconds) => `${seconds / 3600} ч`;
-
-  function coordinates(meta) {
-    if (meta?.latitude == null || meta?.longitude == null) return "не указаны";
-    return `${Number(meta.latitude).toFixed(5)}, ${Number(meta.longitude).toFixed(5)}`;
-  }
-
-  function setupFloorMap() {
-    if (!el.floorMap || !el.floorPlan) return;
-    const tabs = el.floorMap.querySelectorAll("[data-floor]");
-    tabs.forEach((tab) => {
-      tab.addEventListener("click", () => {
-        const floor = floorPlans[tab.dataset.floor];
-        if (!floor) return;
-        tabs.forEach((item) => {
-          const active = item === tab;
-          item.classList.toggle("is-active", active);
-          item.setAttribute("aria-selected", String(active));
-        });
-        el.floorPlan.src = floor.image;
-        el.floorPlan.alt = `План ${floor.label} Учебного корпуса №1 НГУ`;
-        el.floorCaption.textContent = `${floor.label} · Учебный корпус №1`;
-      });
-    });
-  }
 
   function ago(ts) {
     if (!ts) return "—";
@@ -175,13 +130,15 @@
       el.deviceName.textContent = "не подключён";
       el.deviceSerial.textContent = "—";
       el.deviceLink.textContent = "—";
-      el.deviceCoordinates.textContent = "—";
       return;
     }
 
     const s = primary;
-    el.co2.textContent = fmtInt(s.co2);
-    el.temp.textContent = fmtTemp(s.temp);
+    const temperature = s.meta?.metric === "temp";
+    el.readingLabel.textContent = temperature ? "температура" : "концентрация CO₂";
+    el.readingUnit.textContent = temperature ? "°C" : "ppm";
+    el.co2.textContent = temperature ? (s.temp == null ? "—" : s.temp.toFixed(1)) : fmtInt(s.co2);
+    el.temp.textContent = temperature ? "—" : fmtTemp(s.temp);
     el.interval.textContent = fmtSec(s.interval);
     el.packets.textContent = fmtInt(s.packets);
 
@@ -191,12 +148,11 @@
     el.deviceName.textContent = sensorName(s);
     el.deviceSerial.textContent = s.meta.serial;
     el.deviceLink.textContent = `USB HID · ${s.meta.vid}:${s.meta.pid}`;
-    el.deviceCoordinates.textContent = coordinates(s.meta);
   }
 
   // ───────────────────────── шкала ─────────────────────────
   function renderGauge() {
-    if (!primary || primary.co2 === null || primary.co2 === undefined) {
+    if (!primary || primary.meta?.metric === "temp" || primary.co2 === null || primary.co2 === undefined) {
       el.gaugeMarker.hidden = true;
       el.gaugeNote.textContent = "—";
       return;
@@ -205,6 +161,55 @@
     el.gaugeMarker.hidden = false;
     el.gaugeMarker.style.left = `${(ratio * 100).toFixed(2)}%`;
     el.gaugeNote.textContent = `${fmtInt(primary.co2)} ppm · ${primary.verdict}`;
+  }
+
+  function alertTime(ts) {
+    if (!ts) return "время неизвестно";
+    return new Date(ts * 1000).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function renderAlerts() {
+    const now = Date.now();
+    const alerts = (state?.sensors || [])
+      .filter((sensor) => {
+        const high = Number.isFinite(sensor.co2) && sensor.co2 > 1400;
+        if (!high) {
+          alertStarted.delete(sensor.id);
+          alertDismissed.delete(sensor.id);
+          return false;
+        }
+        if (alertDismissed.has(sensor.id)) return false;
+        if (!alertStarted.has(sensor.id)) alertStarted.set(sensor.id, now);
+        if (now - alertStarted.get(sensor.id) >= ALERT_TTL_MS) {
+          alertDismissed.add(sensor.id);
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.co2 - a.co2);
+    el.alerts.replaceChildren();
+    el.alertsCard.hidden = alerts.length === 0;
+    for (const sensor of alerts) {
+      const item = document.createElement("div");
+      item.className = "alert-item";
+      const copy = document.createElement("div");
+      copy.className = "alert-copy";
+      const name = document.createElement("strong");
+      name.textContent = sensorName(sensor);
+      const time = document.createElement("span");
+      time.textContent = `измерение ${alertTime(sensor.last_update)}`;
+      copy.append(name, time);
+      const value = document.createElement("b");
+      value.textContent = `${fmtInt(sensor.co2)} ppm`;
+      item.append(copy, value);
+      el.alerts.append(item);
+    }
   }
 
   // ───────────────────────── график ─────────────────────────
@@ -220,13 +225,14 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const allPoints = chartHistory.filter((p) => p[1] !== null && p[1] !== undefined);
+     const metricIndex = primary?.meta?.metric === "temp" ? 1 : 1;
+     const allPoints = chartHistory.filter((p) => p[metricIndex] !== null && p[metricIndex] !== undefined);
     const latest = allPoints[allPoints.length - 1]?.[0] || Date.now() / 1000;
     const periodStart = latest - chartPeriod;
     const points = allPoints.filter((p) => p[0] >= periodStart);
     el.chartEmpty.hidden = points.length >= 2;
     if (points.length < 2) {
-      el.chartStats.textContent = "мин — · среднее — · макс —";
+       el.chartStats.textContent = "мин — · среднее — · макс —";
       el.chartNote.textContent = periodLabel(chartPeriod);
       return;
     }
@@ -245,7 +251,7 @@
     const t0 = lastT - span;
 
     const visible = points.filter((p) => p[0] >= t0);
-    const values = visible.map((p) => p[1]);
+     const values = visible.map((p) => p[metricIndex]);
 
     const rawMin = Math.min(...values);
     const rawMax = Math.max(...values);
@@ -257,7 +263,7 @@
 
     // фоновые полосы качества
     const bands = [
-      [400, 600, "rgba(61,220,151,0.07)"],
+      [400, 600, "rgba(123,196,196,0.07)"],
       [600, 800, "rgba(142,224,106,0.06)"],
       [800, 1000, "rgba(242,201,76,0.06)"],
       [1000, 1400, "rgba(255,159,67,0.07)"],
@@ -290,7 +296,7 @@
     }
 
     // линия
-    const color = primary.online ? "#3ddc97" : "#8ba1ae";
+    const color = primary.online ? "#7bc4c4" : "#8ba1ae";
 
     ctx.beginPath();
     visible.forEach((p, i) => {
@@ -302,8 +308,8 @@
 
     // заливка под линией
     const fill = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    fill.addColorStop(0, "rgba(61,220,151,0.22)");
-    fill.addColorStop(1, "rgba(61,220,151,0.0)");
+    fill.addColorStop(0, "rgba(123,196,196,0.22)");
+    fill.addColorStop(1, "rgba(123,196,196,0.0)");
     ctx.save();
     ctx.lineTo(x(visible[visible.length - 1][0]), padT + plotH);
     ctx.lineTo(x(visible[0][0]), padT + plotH);
@@ -332,7 +338,7 @@
     ctx.fill();
     ctx.beginPath();
     ctx.arc(x(last[0]), y(last[1]), 8, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(61,220,151,0.16)";
+    ctx.fillStyle = "rgba(123,196,196,0.16)";
     ctx.fill();
 
     // подписи времени
@@ -348,8 +354,10 @@
 
     // подписи
     const avg = Math.round(values.reduce((a, b) => a + b, 0) / values.length);
+    const temperature = primary?.meta?.metric === "temp";
     el.chartStats.textContent =
-      `мин ${fmtInt(rawMin)} · среднее ${fmtInt(avg)} · макс ${fmtInt(rawMax)}`;
+      `мин ${fmtMetric(rawMin, temperature)} · среднее ${fmtMetric(avg, temperature)} · макс ${fmtMetric(rawMax, temperature)}`;
+    el.chartLabel.textContent = primary?.meta?.metric === "temp" ? "Температура, °C" : "CO₂, ppm";
     el.chartNote.textContent = periodLabel(chartPeriod);
   }
 
@@ -371,15 +379,40 @@
       return;
     }
 
+    const physicalCount = state?.count ?? sensors.length;
+    const streamCount = state?.stream_count ?? sensors.length;
     el.sensorsNote.textContent =
-      `${sensors.length} устройств${sensors.length === 1 ? "о" : ""} · ` +
-      `онлайн ${sensors.filter((s) => s.online).length}`;
+      `${physicalCount} устройств${physicalCount === 1 ? "о" : ""} · ` +
+      `онлайн ${state?.online ?? sensors.filter((s) => s.online).length}` +
+      (streamCount !== physicalCount ? ` · потоков ${streamCount}` : "");
 
     for (const s of sensors) {
       const card = document.createElement("div");
       card.className = "sensor";
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.setAttribute("aria-label", `Показать график датчика ${sensorName(s)}`);
+      card.setAttribute("aria-pressed", String(s.id === selectedSensorId));
+      if (s.id === selectedSensorId) card.classList.add("sensor-selected");
       if (s.online && minCo2 !== maxCo2 && s.co2 === maxCo2) card.classList.add("sensor-highest");
       if (s.online && minCo2 !== maxCo2 && s.co2 === minCo2) card.classList.add("sensor-lowest");
+      const selectSensor = () => {
+        if (selectedSensorId !== s.id) {
+          selectedSensorId = s.id;
+          localStorage.setItem("montorco-selected-sensor", selectedSensorId);
+          historySensorId = null;
+          chartHistory = [];
+          if (state) render(state);
+        }
+        el.chart.closest(".chart-card").scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+      card.addEventListener("click", selectSensor);
+      card.addEventListener("keydown", (event) => {
+        if (event.target === card && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          selectSensor();
+        }
+      });
 
       const top = document.createElement("div");
       top.className = "sensor-top";
@@ -387,7 +420,10 @@
       const name = document.createElement("div");
       name.className = "sensor-name";
       name.textContent = sensorName(s);
-      name.addEventListener("dblclick", () => renameSensor(s));
+      name.addEventListener("dblclick", (event) => {
+        event.stopPropagation();
+        renameSensor(s);
+      });
 
       const st = document.createElement("div");
       st.className = `sensor-state ${s.online ? "online" : "offline"}`;
@@ -413,11 +449,16 @@
         mk("Темп.", fmtTemp(s.temp)),
       );
 
+      const lastMessage = document.createElement("div");
+      lastMessage.className = "sensor-last-message";
+      lastMessage.textContent = `Последнее сообщение: ${ago(s.last_update)}`;
+      if (s.last_update) lastMessage.title = new Date(s.last_update * 1000).toLocaleString("ru-RU");
+
       const path = document.createElement("div");
       path.className = "sensor-path";
-      path.textContent = `${s.meta.vid}:${s.meta.pid} · ${s.meta.serial} · ${coordinates(s.meta)}`;
+      path.textContent = `${s.meta.vid}:${s.meta.pid} · ${s.meta.serial}`;
 
-      card.append(top, values, path);
+      card.append(top, values, lastMessage, path);
       el.sensors.append(card);
     }
   }
@@ -440,53 +481,6 @@
       render(updated);
     } catch (error) {
       window.alert("Не удалось переименовать датчик. Повторите попытку.");
-    }
-  }
-
-  // ───────────────────────── телеметрия ─────────────────────────
-  function renderTelemetry() {
-    el.telemetry.textContent = "";
-
-    if (!primary) {
-      const row = document.createElement("div");
-      const dt = document.createElement("dt");
-      dt.textContent = "Состояние";
-      const dd = document.createElement("dd");
-      dd.textContent = "устройство не найдено";
-      row.append(dt, dd);
-      el.telemetry.append(row);
-      return;
-    }
-
-    const m = primary.meta;
-    const rows = [
-      ["Имя устройства", sensorName(primary)],
-      ["Изготовитель", m.manufacturer],
-      ["Модель", m.product],
-      ["Серийный номер", m.serial],
-      ["VID : PID", `${m.vid} : ${m.pid}`],
-      ["Интерфейс", `${m.interface}`],
-      ["Usage page / usage", `${m.usage_page} / ${m.usage}`],
-      ["Кодировка пакета", primary.encoding === "encrypted" ? "шифрованная" :
-        primary.encoding === "plain" ? "открытая" : "—"],
-      ["Последний пакет", primary.last_packet || "—"],
-      ["Принято пакетов", fmtInt(primary.packets)],
-      ["Служебных пакетов", fmtInt(primary.skipped)],
-      ["Период опроса", fmtSec(primary.interval)],
-      ["Последнее обновление", ago(primary.last_update)],
-      ["Путь HID", m.path],
-      ["Широта", m.latitude == null ? "—" : Number(m.latitude).toFixed(5)],
-      ["Долгота", m.longitude == null ? "—" : Number(m.longitude).toFixed(5)],
-    ];
-
-    for (const [label, value] of rows) {
-      const row = document.createElement("div");
-      const dt = document.createElement("dt");
-      dt.textContent = label;
-      const dd = document.createElement("dd");
-      dd.textContent = value;
-      row.append(dt, dd);
-      el.telemetry.append(row);
     }
   }
 
@@ -544,8 +538,8 @@
     renderConnection();
     renderHero();
     renderGauge();
+    renderAlerts();
     renderSensors();
-    renderTelemetry();
     drawChart();
   }
 
@@ -565,7 +559,6 @@
     });
   });
 
-  setupFloorMap();
 
   el.sensorsHeading.addEventListener("dblclick", () => {
     const sensor = primary || state?.sensors?.[0];
