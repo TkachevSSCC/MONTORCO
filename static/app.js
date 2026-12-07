@@ -541,6 +541,7 @@
     renderAlerts();
     renderSensors();
     drawChart();
+    window.dispatchEvent(new CustomEvent("montorco:state", { detail: snapshot }));
   }
 
   el.sensorPicker.addEventListener("change", () => {

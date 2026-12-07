@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import json
 import threading
 import time
+import uuid
 from urllib.request import Request, urlopen
 
 import hid
@@ -20,6 +20,36 @@ VENDOR_ID = 0x04D9
 PRODUCT_ID = 0xA052
 MAGIC_TABLE = (0, 0, 0, 0, 0, 0, 0, 0)
 MAGIC_WORD = [((w << 4) & 0xFF) | (w >> 4) for w in bytearray(b"Htemp99e")]
+
+
+def host_identity() -> str:
+    """MAC сетевой карты; случайный fallback uuid.getnode не принимается."""
+    node = uuid.getnode()
+    if node <= 0 or node >= (1 << 48) - 1 or node & (1 << 40):
+        raise RuntimeError("Не удалось определить MAC-адрес сетевой карты компьютера")
+    return "mac:" + ":".join(f"{byte:02x}" for byte in node.to_bytes(6, "big"))
+
+
+def device_identity(info: dict, host_id: str) -> dict:
+    """Не зависит от показаний; полный SHA-256 служит номером устройства."""
+    path = info.get("path", b"")
+    # Сохраняем точные байты пути: замена невалидного UTF-8 может склеить пути.
+    path_key = path.hex() if isinstance(path, bytes) else str(path)
+    serial = str(info.get("serial_number") or "").strip()
+    if serial in ("0", "—", "unknown") or info.get("duplicate_serial"):
+        serial = ""
+    source = "usb-serial" if serial else "host-usb-path"
+    if not serial and not path_key:
+        raise ValueError("У устройства нет ни серийного номера, ни HID-пути")
+    key = json.dumps([2, host_id, info.get("vendor_id", VENDOR_ID),
+                      info.get("product_id", PRODUCT_ID), source, serial or path_key,
+                      info.get("interface_number", -1), info.get("usage_page", 0),
+                      info.get("usage", 0)], ensure_ascii=True, separators=(",", ":"))
+    number = hashlib.sha256(key.encode()).hexdigest().upper()
+    return {"sensor_id": f"sensor-v2-{number.lower()}",
+            "device_number": number, "hardware_serial": serial or None,
+            "host_identity_source": "mac-address",
+            "identity_source": source, "identity_version": 2}
 
 
 def _to_int(data: list[int]) -> int:
@@ -71,18 +101,15 @@ def send(url: str, payload: dict) -> None:
 
 def run_device(args: argparse.Namespace, info: dict) -> None:
     path = info.get("path", b"")
-    raw_path = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
-    host_id = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "unknown-host"
-    legacy_hash = hashlib.sha256(raw_path.encode()).hexdigest().upper()
-    path_hash = hashlib.sha256(f"{host_id}\0{raw_path}".encode()).hexdigest().upper()
-    sensor_id = f"sensor-{path_hash[:16].lower()}"
-    legacy_sensor_id = f"sensor-{legacy_hash[:16].lower()}"
-    display_name = f"CO₂ датчик {path_hash[:6]}"
+    identity = device_identity(info, args.host_id)
+    sensor_id = identity["sensor_id"]
+    display_name = f"CO₂ датчик {identity['device_number'][:12]}"
     meta = {
         "name": display_name,
         "manufacturer": info.get("manufacturer_string"),
         "product": info.get("product_string") or "CO2 monitor",
-        "serial": "—",
+        "serial": identity["device_number"],
+        **{key: value for key, value in identity.items() if key != "sensor_id"},
         "vid": f"{info.get('vendor_id', VENDOR_ID):04x}",
         "pid": f"{info.get('product_id', PRODUCT_ID):04x}",
         "interface": info.get("interface_number", -1),
@@ -148,7 +175,7 @@ def run_device(args: argparse.Namespace, info: dict) -> None:
             current_co2, current_temp = decode(raw)
             packet_encoding = "plain"
             if current_co2 is None and current_temp is None:
-                current_co2, current_temp = decode(decrypt(raw))
+                current_co2, current_temp = decode(decrypt(raw)) if len(raw) == 8 else (None, None)
                 packet_encoding = "encrypted"
             if current_co2 is None and current_temp is None:
                 skipped += 1
@@ -179,7 +206,7 @@ def run_device(args: argparse.Namespace, info: dict) -> None:
             try:
                 send(args.url, {
                     "sensor_id": sensor_id,
-                    "legacy_sensor_id": legacy_sensor_id,
+                    "identity_version": 2,
                     "meta": meta,
                     "co2": co2,
                     "temp": temp,
@@ -198,6 +225,7 @@ def run_device(args: argparse.Namespace, info: dict) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
+    args.host_id = host_identity()
     workers: dict[str, threading.Thread] = {}
     while True:
         try:
@@ -207,6 +235,12 @@ def run(args: argparse.Namespace) -> None:
             time.sleep(4)
             continue
 
+        serial_counts: dict[str, int] = {}
+        for info in found:
+            serial = str(info.get("serial_number") or "").strip()
+            serial_counts[serial] = serial_counts.get(serial, 0) + 1
+        found = [{**info, "duplicate_serial": serial_counts[str(info.get("serial_number") or "").strip()] > 1}
+                 for info in found]
         selected = found
         if args.sensor_path:
             selected = [item for item in found
@@ -224,7 +258,7 @@ def run(args: argparse.Namespace) -> None:
 
         for info in selected:
             path = info.get("path", b"")
-            key = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
+            key = path.hex() if isinstance(path, bytes) else str(path)
             worker = workers.get(key)
             if worker is None or not worker.is_alive():
                 product = info.get("product_string") or "CO2 monitor"
@@ -254,8 +288,13 @@ def main() -> None:
             found = devices()
         except Exception as exc:
             raise SystemExit(f"Не удалось перечислить HID-устройства: {exc}") from exc
+        host_id = host_identity()
         for item in found:
-            print(json.dumps(item, ensure_ascii=False, default=lambda value: value.decode(errors="replace")))
+            serial = str(item.get("serial_number") or "").strip()
+            item = {**item, "duplicate_serial": sum(
+                str(other.get("serial_number") or "").strip() == serial for other in found) > 1}
+            print(json.dumps({**item, **device_identity(item, host_id)}, ensure_ascii=False,
+                             default=lambda value: value.decode(errors="replace")))
         return
     run(args)
 

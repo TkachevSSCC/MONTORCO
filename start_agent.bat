@@ -40,6 +40,8 @@ if not defined PYTHON call :install_python
 if not defined PYTHON goto :setup_error
 
 echo [2/5] Downloading agent...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$task=Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue; if ($task) { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }" >>"%LOG%" 2>&1
+if errorlevel 1 goto :setup_error
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '%BASE%/remote_agent.py' -OutFile '%DIR%\remote_agent.py' -TimeoutSec 30" >>"%LOG%" 2>&1
 if errorlevel 1 goto :setup_error
 
@@ -58,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='
 if errorlevel 1 goto :setup_error
 
 echo [6/6] Starting agent in background...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent'; if ((Get-ScheduledTaskInfo -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue).State -eq 'Running') { exit 0 }; Start-ScheduledTask -InputObject $task; Start-Sleep -Seconds 2; if ((Get-ScheduledTaskInfo -TaskName 'MONTORCO CO2 Agent').State -ne 'Running') { exit 1 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent'; if ($task.State -eq 'Running') { exit 0 }; Start-ScheduledTask -InputObject $task; Start-Sleep -Seconds 2; if ((Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent').State -ne 'Running') { exit 1 }"
 if errorlevel 1 goto :setup_error
 echo Agent started hidden. It will start automatically with Windows for all users.
 timeout /t 3 /nobreak >nul

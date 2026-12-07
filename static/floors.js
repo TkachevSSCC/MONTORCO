@@ -1,0 +1,218 @@
+/* Официальные планы НГУ; координаты датчиков задаются относительно изображения. */
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const key = "montorco-floor-assignments";
+  let assignments = {};
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || "{}");
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) assignments = saved;
+  } catch { /* При недоступном хранилище можно работать до закрытия страницы. */ }
+  let sensors = [];
+  let floor = 1;
+  let placing = false;
+  let zoom = 100;
+  function selectView(view) {
+    const map = view === "map";
+    $("floors-section").hidden = !map;
+    $("sensors-section").hidden = map;
+    $("view-map").setAttribute("aria-pressed", String(map));
+    $("view-sensors").setAttribute("aria-pressed", String(!map));
+    try { localStorage.setItem("montorco-view", map ? "map" : "sensors"); } catch {}
+    if (!map) {
+      $("floor-sidebar").hidden = true;
+      $("placement-toggle").setAttribute("aria-expanded", "false");
+      document.querySelector(".floor-layout").classList.remove("is-editing");
+      placing = false;
+      $("floor-plan").classList.remove("is-placing");
+    }
+  }
+  $("view-sensors").addEventListener("click", () => selectView("sensors"));
+  $("view-map").addEventListener("click", () => selectView("map"));
+  try { selectView(localStorage.getItem("montorco-view")); } catch { selectView("sensors"); }
+  $("placement-toggle").addEventListener("click", () => {
+    selectView("map");
+    const panel = $("floor-sidebar");
+    panel.hidden = !panel.hidden;
+    $("placement-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+    document.querySelector(".floor-layout").classList.toggle("is-editing", !panel.hidden);
+    if (!panel.hidden) {
+      panel.scrollIntoView({ behavior: "smooth", block: "center" });
+      $("floor-sensor").focus({ preventScroll: true });
+    } else {
+      placing = false;
+      $("floor-plan").classList.remove("is-placing");
+    }
+  });
+  const plans = [
+    "/upload/iblock/9c7/NSU_Plan_Education_0_level.jpg",
+    "/upload/iblock/942/NSU_Plan_Education_1_level.jpg",
+    "/upload/iblock/e89/0mjdhn3sl8kpicqts022lk1vvn1hi8t1/NSU_Plan_Education_2_level.png",
+    "/upload/iblock/1f0/tirowyyi6kwsss0ogz7mj4uhah27fa9p/NSU_Plan_Education_3_level.png",
+    "/upload/iblock/2ee/diogikb3fzuyjbl5of9mz1ahlatnre4e/NSU_Plan_Education_4_level_%D1%84%D0%BE%D1%82%D0%BE%D1%88%D0%BE%D0%BF.png",
+    "/upload/iblock/311/NSU_Plan_Education_5_level.jpg",
+  ];
+  const validFloor = (value) => value !== "" && value != null && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 5;
+  const hasPoint = (a) => Number.isFinite(a?.x) && Number.isFinite(a?.y) && a.x >= 0 && a.x <= 100 && a.y >= 0 && a.y <= 100;
+  const quality = (s) => !s.online || !Number.isFinite(s.co2) ? "lost" : s.co2 >= 1400 ? "high" : s.co2 >= 800 ? "warm" : "fresh";
+  const name = (s) => s.meta?.name || "CO₂ датчик";
+
+  function fillForm() {
+    const assignment = assignments[$("floor-sensor").value];
+    $("floor-assignment").value = validFloor(assignment?.floor) ? assignment.floor : floor;
+    $("floor-room").value = assignment?.room || "";
+  }
+
+  function render() {
+    $("floor-label").textContent = floor === 0 ? "ЦОКОЛЬ" : String(floor).padStart(2, "0");
+    const image = $("floor-image");
+    if (image.dataset.floor !== String(floor)) {
+      image.dataset.floor = floor;
+      zoom = 100;
+      image.src = `https://www.nsu.ru${plans[floor]}`;
+      image.alt = `План: ${floor === 0 ? "цоколь" : `${floor} этаж`}, учебный корпус №1 НГУ`;
+      $("floor-image-status").textContent = "Загрузка плана…";
+    }
+    $("floor-source").href = `https://www.nsu.ru/n/university/maps/Uchebniy-korpus-n1/${2237723 + floor}/`;
+    $("floor-number").value = floor;
+    $("floor-down").disabled = floor === 0;
+    $("floor-up").disabled = floor === 5;
+    const placed = sensors.filter((s) => Number(assignments[s.id]?.floor) === floor);
+    $("floor-summary").textContent = `${placed.length} точек · ${placed.filter((s) => s.online).length} на связи`;
+    $("floor-empty").hidden = placed.length > 0;
+    const container = $("floor-points");
+    const focusId = container.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    container.replaceChildren();
+    $("floor-unplaced").replaceChildren();
+    for (const sensor of placed) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `floor-point ${quality(sensor)}`;
+      button.dataset.id = sensor.id;
+      const assignment = assignments[sensor.id];
+      if (hasPoint(assignment)) {
+        button.style.left = `${assignment.x}%`;
+        button.style.top = `${assignment.y}%`;
+      }
+      button.setAttribute("aria-pressed", String($("floor-sensor").value === sensor.id));
+      const label = document.createElement("span");
+      label.textContent = assignments[sensor.id].room || name(sensor);
+      const value = document.createElement("strong");
+      value.textContent = sensor.online && Number.isFinite(sensor.co2) ? `${sensor.co2} ppm` : "нет данных";
+      const temp = document.createElement("small");
+      temp.textContent = sensor.online && Number.isFinite(sensor.temp) ? `${sensor.temp.toFixed(1)} °C` : "нет связи";
+      button.title = name(sensor);
+      button.append(label, value, temp);
+      button.addEventListener("click", () => {
+        $("floor-sensor").value = sensor.id;
+        fillForm();
+        const picker = $("sensor-picker");
+        picker.value = sensor.id;
+        picker.dispatchEvent(new Event("change"));
+      });
+      (hasPoint(assignment) ? container : $("floor-unplaced")).append(button);
+      if (!hasPoint(assignment)) button.title = `${name(sensor)} — положение на плане не указано`;
+      if (focusId === sensor.id) button.focus({ preventScroll: true });
+    }
+  }
+
+  function update(snapshot) {
+    sensors = snapshot.sensors || [];
+    const select = $("floor-sensor");
+    const previous = select.value;
+    const signature = JSON.stringify(sensors.map((s) => [s.id, name(s)]));
+    if (select.dataset.signature !== signature) {
+      select.dataset.signature = signature;
+      select.replaceChildren();
+      for (const sensor of sensors) select.add(new Option(name(sensor), sensor.id));
+      if (!sensors.length) select.add(new Option("Датчики не найдены", ""));
+      if (sensors.some((s) => s.id === previous)) select.value = previous;
+      fillForm();
+    }
+    $("floor-save").disabled = !sensors.length;
+    $("floor-remove").disabled = !sensors.length;
+    $("floor-place").disabled = !sensors.length;
+    render();
+  }
+
+  function changeFloor(next) {
+    if (validFloor(next)) floor = Number(next);
+    placing = false;
+    $("floor-plan").classList.remove("is-placing");
+    render();
+  }
+  $("floor-down").addEventListener("click", () => changeFloor(floor - 1));
+  $("floor-up").addEventListener("click", () => changeFloor(floor + 1));
+  $("floor-number").addEventListener("change", (e) => changeFloor(e.target.value));
+  $("floor-sensor").addEventListener("change", () => { fillForm(); render(); });
+  function persist() {
+    try {
+      localStorage.setItem(key, JSON.stringify(assignments));
+      $("floor-feedback").textContent = "Расположение сохранено в этом браузере";
+    } catch {
+      $("floor-feedback").textContent = "Хранилище недоступно: назначение действует до закрытия страницы";
+    }
+    render();
+  }
+  $("floor-save").addEventListener("click", () => {
+    const id = $("floor-sensor").value;
+    if (!id || !validFloor($("floor-assignment").value)) {
+      $("floor-feedback").textContent = "Выберите цоколь или этаж от 1 до 5";
+      return;
+    }
+    floor = Number($("floor-assignment").value);
+    assignments[id] = { ...(Number(assignments[id]?.floor) === floor ? assignments[id] : {}), floor, room: $("floor-room").value.trim() };
+    persist();
+  });
+  $("floor-remove").addEventListener("click", () => {
+    delete assignments[$("floor-sensor").value];
+    persist();
+    $("floor-feedback").textContent = "Датчик убран со схемы";
+    fillForm();
+  });
+  window.addEventListener("montorco:state", (event) => update(event.detail));
+  $("floor-image").addEventListener("load", () => {
+    $("floor-image-status").textContent = "";
+    setZoom(zoom);
+  });
+  $("floor-image").addEventListener("error", () => { $("floor-image-status").textContent = "План не загрузился. Откройте его по ссылке «Источник: НГУ»."; });
+  function setZoom(value) {
+    zoom = Math.max(100, Math.min(400, value));
+    const image = $("floor-image");
+    const viewport = document.querySelector(".floor-viewport");
+    const ratio = image.naturalWidth && image.naturalHeight ? image.naturalWidth / image.naturalHeight : 1;
+    const fittedWidth = Math.min(viewport.clientWidth, viewport.clientHeight * ratio);
+    $("floor-plan").style.width = `${fittedWidth * zoom / 100}px`;
+    $("floor-zoom-reset").textContent = `${zoom}%`;
+    if (zoom === 100) {
+      viewport.scrollTop = 0;
+      viewport.scrollLeft = 0;
+    }
+  }
+  new ResizeObserver(() => setZoom(zoom)).observe(document.querySelector(".floor-viewport"));
+  $("floor-zoom-in").addEventListener("click", () => setZoom(zoom + 50));
+  $("floor-zoom-out").addEventListener("click", () => setZoom(zoom - 50));
+  $("floor-zoom-reset").addEventListener("click", () => setZoom(100));
+  $("floor-place").addEventListener("click", () => {
+    changeFloor($("floor-assignment").value);
+    placing = true;
+    $("floor-plan").classList.add("is-placing");
+    $("floor-feedback").textContent = "Нажмите нужное место на плане. Esc — отменить.";
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") changeFloor(floor); });
+  $("floor-plan").addEventListener("click", (e) => {
+    if (!placing || e.target.closest("button") || !$("floor-image").naturalWidth) return;
+    const id = $("floor-sensor").value;
+    if (!id) return;
+    const rect = $("floor-plan").getBoundingClientRect();
+    assignments[id] = { floor, room: $("floor-room").value.trim(),
+      x: Math.max(0, Math.min(100, (e.clientX - rect.left) / rect.width * 100)),
+      y: Math.max(0, Math.min(100, (e.clientY - rect.top) / rect.height * 100)) };
+    changeFloor(floor);
+    persist();
+  });
+  fetch("api/state").then((r) => r.json()).then(update).catch(() => {
+    $("floor-summary").textContent = "Нет связи с сервером";
+  });
+  render();
+})();

@@ -180,6 +180,16 @@ class HistoryStore:
         with self.lock:
             return dict(self.db.execute("SELECT sensor_id, name FROM sensor_names"))
 
+    def sensor_ids(self) -> set[str]:
+        with self.lock:
+            reading_ids = self.db.execute(
+                "SELECT DISTINCT sensor_id FROM readings"
+            ).fetchall()
+            named_ids = self.db.execute(
+                "SELECT sensor_id FROM sensor_names"
+            ).fetchall()
+        return {row[0] for row in reading_ids + named_ids}
+
     def set_sensor_name(self, sensor_id: str, name: str | None) -> None:
         with self.lock:
             if name is None:
@@ -438,6 +448,7 @@ class SensorManager:
 
 class RemoteReading(BaseModel):
     sensor_id: str = Field(min_length=1, max_length=512)
+    identity_version: int = Field(default=1, ge=1, le=2)
     legacy_sensor_id: str | None = Field(default=None, max_length=512)
     meta: dict = Field(default_factory=dict)
     co2: int | None = None
@@ -643,6 +654,8 @@ def disambiguate_sensor_names(sensors: list[dict]) -> list[dict]:
 
 def physical_sensor_key(sensor: dict) -> str:
     """Возвращает ключ физического прибора для потоков, показанных отдельно."""
+    if sensor.get("meta", {}).get("identity_version") == 2:
+        return sensor["id"]
     if "#t" in sensor["id"]:
         base_id = sensor["id"].split("#t", 1)[0]
         name = str(sensor.get("meta", {}).get("name") or "")
@@ -762,6 +775,28 @@ def api_state() -> dict:
     }
 
 
+@app.get("/api/sensors")
+def api_sensors() -> dict:
+    """Возвращает ID датчиков, присутствующих сейчас или сохранённых в истории."""
+    sensor_ids = history_store.sensor_ids()
+    local = manager.snapshot()
+    sensor_ids.update(sensor["id"] for sensor in local["sensors"])
+    with remote_lock:
+        sensor_ids.update(f"remote:{sensor_id}" for sensor_id in remote_readings)
+    result = sorted(sensor_ids)
+    return {"count": len(result), "sensor_ids": result}
+
+
+@app.get("/api/sensor")
+def api_sensor(sensor_id: str) -> dict:
+    """Возвращает текущий снимок датчика по его ID."""
+    snapshot = api_state()
+    for sensor in snapshot["sensors"]:
+        if sensor["id"] == sensor_id:
+            return sensor
+    raise HTTPException(status_code=404, detail="Датчик не найден")
+
+
 @app.post("/api/sensors/name")
 def rename_sensor(rename: SensorRename) -> dict:
     name = rename.name.strip() if rename.name is not None else None
@@ -808,6 +843,11 @@ def api_history(sensor_id: str) -> dict:
 
 @app.post("/api/remote/reading")
 def remote_reading(reading: RemoteReading) -> dict:
+    if reading.identity_version == 2:
+        number = reading.sensor_id.removeprefix("sensor-v2-")
+        if (not reading.sensor_id.startswith("sensor-v2-") or len(number) != 64
+                or any(char not in "0123456789abcdef" for char in number)):
+            raise HTTPException(status_code=422, detail="Некорректный номер устройства v2")
     now = time.time()
     with remote_lock:
         expired = [sensor_id for sensor_id, item in remote_readings.items()
@@ -821,12 +861,14 @@ def remote_reading(reading: RemoteReading) -> dict:
             key.startswith(f"remote:{reading.sensor_id}#t") and "3307" in name
             for key, name in names.items()
         )
-        if has_named_3307 and remote_temp_bucket(reading.temp) is not None:
+        if reading.identity_version == 2:
+            stream_id = reading.sensor_id
+        elif has_named_3307 and remote_temp_bucket(reading.temp) is not None:
             stream_id = f"{reading.sensor_id}#t{remote_temp_bucket(reading.temp)}"
         else:
             stream_id = reading.sensor_id
         history = history_store.load(f"remote:{stream_id}")
-        if stream_id == reading.sensor_id:
+        if reading.identity_version == 1 and stream_id == reading.sensor_id:
             stream_id = remote_stream_key(reading.sensor_id, reading.temp, history)
         item = remote_readings.get(stream_id)
         history = item["history"] if item else history_store.load(f"remote:{stream_id}")
@@ -835,7 +877,7 @@ def remote_reading(reading: RemoteReading) -> dict:
         previous = item or {}
         named_history = []
         for named_id, name in names.items():
-            if (named_id.startswith(f"remote:{reading.sensor_id}#t")
+            if (reading.identity_version == 1 and named_id.startswith(f"remote:{reading.sensor_id}#t")
                     and "3312" in name):
                 named_history.extend(history_store.load(named_id))
         if not item and named_history:
@@ -847,7 +889,7 @@ def remote_reading(reading: RemoteReading) -> dict:
         )
         value_updated_at = (
             now if value_changed else
-            item.get("value_updated_at",
+            (item or {}).get("value_updated_at",
                      max((point[0] for point in named_history), default=history[-1][0] if history else now))
         )
         if (reading.co2 is not None and value_changed
@@ -858,6 +900,7 @@ def remote_reading(reading: RemoteReading) -> dict:
         remote_readings[stream_id] = {
             "sensor_id": stream_id,
             "meta": {**reading.meta,
+                      "identity_version": reading.identity_version,
                       "name": reading.meta.get("name") or f"CO₂ датчик {stream_id[-6:].upper()}",
                      "remote": True,
                      "product": reading.meta.get("product") or "CO2 monitor (remote)",
@@ -870,7 +913,7 @@ def remote_reading(reading: RemoteReading) -> dict:
             "received_at": now, "history": history,
             "value_updated_at": value_updated_at,
         }
-        if reading.legacy_sensor_id:
+        if reading.identity_version == 1 and reading.legacy_sensor_id:
             bucket = remote_temp_bucket(reading.temp)
             if bucket is not None and not history_store.sensor_names().get(f"remote:{stream_id}"):
                 legacy_name = history_store.sensor_names().get(

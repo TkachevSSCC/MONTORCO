@@ -21,6 +21,7 @@
       <span class="conn-dot"></span>
       <span class="conn-text">подключение…</span>
     </div>
+    <button class="placement-toggle" id="placement-toggle" type="button" aria-controls="floor-sidebar" aria-expanded="false">Разместить датчики</button>
     <a class="agent-download" href="start_agent.bat" download aria-label="Скачать агент для Windows">
       <span class="agent-download-icon" aria-hidden="true">↓</span>
       <span class="agent-download-label">Скачать агент</span>
@@ -29,8 +30,49 @@
 </header>
 
 <main>
+  <div class="view-switch" role="group" aria-label="Способ отображения датчиков">
+    <button type="button" id="view-sensors" aria-pressed="true" aria-controls="sensors-section">Датчики</button>
+    <button type="button" id="view-map" aria-pressed="false" aria-controls="floors-section">Карта</button>
+  </div>
+  <section class="card floors-card" id="floors-section" aria-labelledby="floors-title" hidden>
+    <div class="floors-heading">
+      <div><p class="eyebrow">НГУ · Учебный корпус №1</p><h2 id="floors-title">Воздух по этажам</h2><p class="floors-subtitle">Планы этажей с официального сайта НГУ</p></div>
+      <div class="floor-navigation" role="group" aria-label="Выбор этажа">
+        <button type="button" id="floor-down" aria-label="Этаж ниже">−</button>
+        <label for="floor-number">Этаж <select id="floor-number"><option value="0">Цоколь</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></label>
+        <button type="button" id="floor-up" aria-label="Этаж выше">+</button>
+      </div>
+    </div>
+    <div class="floor-layout">
+      <div class="floor-scene">
+        <div class="floor-scene-top"><span>СХЕМА ЭТАЖА <b id="floor-label">01</b></span><span id="floor-summary">ожидание данных…</span></div>
+        <div class="floor-tools"><button type="button" id="floor-zoom-out" aria-label="Уменьшить план">−</button><button type="button" id="floor-zoom-reset">100%</button><button type="button" id="floor-zoom-in" aria-label="Увеличить план">+</button><a id="floor-source" target="_blank" rel="noopener noreferrer">Источник: НГУ ↗</a></div>
+        <div class="floor-viewport"><div class="floor-plan" id="floor-plan">
+          <img id="floor-image" alt="План первого этажа учебного корпуса №1 НГУ" referrerpolicy="no-referrer">
+          <div class="floor-points" id="floor-points" role="group" aria-label="Датчики выбранного этажа"></div>
+        </div></div>
+        <p class="floor-empty" id="floor-empty">На этот этаж ещё не назначены датчики.</p>
+        <p id="floor-image-status" role="status"></p>
+        <div class="floor-unplaced" id="floor-unplaced"></div>
+        <div class="floor-legend"><span><i class="floor-dot fresh"></i>до 800 ppm</span><span><i class="floor-dot warm"></i>800–1399</span><span><i class="floor-dot high"></i>от 1400</span><span><i class="floor-dot lost"></i>нет связи</span></div>
+      </div>
+      <aside class="floor-sidebar" id="floor-sidebar" hidden>
+        <h3>Разместить датчик</h3>
+        <p>Выберите устройство, этаж и нажмите «Указать точку на плане».</p>
+        <label for="floor-sensor">Датчик</label><select id="floor-sensor"><option value="">ожидание…</option></select>
+        <label for="floor-assignment">Этаж устройства</label><select id="floor-assignment"><option value="0">Цоколь</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
+        <label for="floor-room">Кабинет или место</label><input id="floor-room" type="text" maxlength="60" placeholder="Например, аудитория 3307">
+        <button type="button" class="floor-save" id="floor-save">Сохранить расположение</button>
+        <button type="button" class="floor-remove" id="floor-place">Указать точку на плане</button>
+        <button type="button" class="floor-remove" id="floor-remove">Убрать со схемы</button>
+        <p id="floor-feedback" role="status"></p>
+        <p class="floor-local-note">Назначения и точки сохраняются в этом браузере. Планы: © НГУ. Место датчика указывается вручную.</p>
+      </aside>
+    </div>
+  </section>
+
   <!-- ───────────── датчики ───────────── -->
-  <section class="card">
+  <section class="card" id="sensors-section">
     <div class="card-head">
       <h2>Датчики</h2>
       <span class="card-note" id="sensors-note">поиск устройств…</span>
@@ -109,7 +151,7 @@
         <div class="chart-empty" id="chart-empty">накапливаем данные…</div>
       </div>
       <div class="chart-foot">
-       <span id="chart-label">CO₂, ppm</span>
+        <span><span id="chart-label">CO₂, ppm</span> · <span id="chart-note">72 ч</span></span>
         <span id="chart-stats">мин — · среднее — · макс —</span>
       </div>
     </section>
@@ -166,5 +208,6 @@
 </main>
 
 <script src="static/app.js"></script>
+<script src="static/floors.js"></script>
 </body>
 </html>
