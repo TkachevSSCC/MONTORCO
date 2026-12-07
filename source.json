@@ -1,0 +1,27 @@
+{
+  "name": "Внешний модуль -- тестовый источник",
+  "description": "Проверка подключения внешнего модуля",
+  "ip": "",
+  "active": true,
+  "domain": "",
+  "data_schema": {
+    "type": "object",
+    "properties": {
+      "description": {
+        "type": "string"
+      },
+      "timestamp": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "payload": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "description",
+      "timestamp",
+      "payload"
+    ]
+  }
+}

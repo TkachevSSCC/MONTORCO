@@ -12,10 +12,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import hid
@@ -23,6 +26,8 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+
+from SINSIG import SigmaClient
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -40,6 +45,13 @@ STALE_AFTER = 20.0        # секунд без пакетов -> датчик �
 SCAN_EVERY = 4.0          # период поиска новых датчиков
 REMOTE_STALE_AFTER = 20.0
 REMOTE_VALUE_STALE_AFTER = 10 * 60.0
+SIGMA_CO2_THRESHOLD = 1400
+
+# Конфигурация имеет значения по умолчанию, чтобы интеграция работала и при
+# запуске через systemd/uvicorn без предварительного `source SINSIG/env.sh`.
+os.environ.setdefault("EVENTS_API", "http://84.237.50.138:8967/api/v1")
+os.environ.setdefault("SIGMA_NO_AUTH", "1")
+os.environ.setdefault("SOURCE_ID", "82a369a0-476d-4868-b3d1-997238f08711")
 
 CODE_CO2 = 0x50
 CODE_TEMP = 0x42
@@ -126,6 +138,11 @@ class HistoryStore:
             "CREATE TABLE IF NOT EXISTS sensor_names ("
             "sensor_id TEXT PRIMARY KEY, name TEXT NOT NULL)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS sensor_locations ("
+            "sensor_id TEXT PRIMARY KEY, floor INTEGER NOT NULL, "
+            "room TEXT NOT NULL DEFAULT '', x REAL, y REAL)"
+        )
         self.db.commit()
         self.prune()
 
@@ -202,8 +219,107 @@ class HistoryStore:
                 )
             self.db.commit()
 
+    def sensor_locations(self) -> dict[str, dict]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT sensor_id, floor, room, x, y FROM sensor_locations"
+            ).fetchall()
+        return {
+            row[0]: {"floor": row[1], "room": row[2], "x": row[3], "y": row[4]}
+            for row in rows
+        }
+
+    def set_sensor_location(self, sensor_id: str, floor: int, room: str,
+                            x: float | None, y: float | None) -> None:
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO sensor_locations(sensor_id, floor, room, x, y) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(sensor_id) DO UPDATE SET floor=excluded.floor, "
+                "room=excluded.room, x=excluded.x, y=excluded.y",
+                (sensor_id, floor, room, x, y),
+            )
+            self.db.commit()
+
+    def delete_sensor_location(self, sensor_id: str) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM sensor_locations WHERE sensor_id = ?", (sensor_id,))
+            self.db.commit()
+
 
 history_store = HistoryStore(BASE_DIR / "readings.sqlite3")
+
+
+class SigmaReporter:
+    """Отправляет показания и события превышения в SIGMA в фоне."""
+
+    def __init__(self) -> None:
+        self.client = SigmaClient()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sigma")
+        self.lock = threading.Lock()
+        self.above_threshold: set[str] = set()
+
+    @staticmethod
+    def _timestamp(timestamp: float | None) -> datetime:
+        return datetime.fromtimestamp(timestamp or time.time(), timezone.utc)
+
+    @staticmethod
+    def _payload(sensor_id: str, sensor_name: str, co2: int,
+                 temperature: float | None, measured_at: float | None) -> dict:
+        return {
+            "sensor_id": sensor_id,
+            "sensor_name": sensor_name,
+            "co2": co2,
+            "temperature": temperature,
+            "measured_at": SigmaReporter._timestamp(measured_at).isoformat(),
+        }
+
+    def submit_reading(self, sensor_id: str, sensor_name: str, co2: int | None,
+                       temperature: float | None, measured_at: float | None,
+                       alert: bool = True) -> None:
+        if co2 is None:
+            return
+        payload = self._payload(sensor_id, sensor_name, co2, temperature, measured_at)
+        with self.lock:
+            was_above = sensor_id in self.above_threshold
+            is_above = co2 > SIGMA_CO2_THRESHOLD
+            if is_above:
+                self.above_threshold.add(sensor_id)
+            else:
+                self.above_threshold.discard(sensor_id)
+        if alert and is_above and not was_above:
+            self.executor.submit(
+                self._send, "Превышение CO₂ выше 1400 ppm", payload, measured_at
+            )
+
+    def _send(self, description: str, payload: dict,
+              measured_at: float | None) -> None:
+        try:
+            self.client.send_event(description, payload, self._timestamp(measured_at))
+        except Exception as exc:
+            print(f"SIGMA: не удалось отправить событие: {exc}", flush=True)
+
+    def send_current(self, readings: list[dict]) -> list[dict]:
+        futures = []
+        submitted = []
+        for reading in readings:
+            if reading["co2"] is None:
+                continue
+            payload = self._payload(
+                reading["sensor_id"], reading["sensor_name"], reading["co2"],
+                reading["temperature"], reading["measured_at"],
+            )
+            futures.append(self.executor.submit(
+                self._send, "Текущее значение CO₂ по запросу", payload,
+                reading["measured_at"],
+            ))
+            submitted.append(payload)
+        for future in futures:
+            future.result()
+        return submitted
+
+
+sigma_reporter = SigmaReporter()
 
 
 class Sensor:
@@ -344,6 +460,10 @@ class Sensor:
                 self.history.append(point)
                 history_store.append(self.id, point)
 
+            sigma_reporter.submit_reading(
+                self.id, self.info["name"], self.co2, self.temp, now
+            )
+
     # -- снимок для API ----------------------------------------------------
     def snapshot(self) -> dict:
         with self.lock:
@@ -466,6 +586,14 @@ class RemoteReading(BaseModel):
 class SensorRename(BaseModel):
     sensor_id: str = Field(min_length=1, max_length=512)
     name: str | None = Field(default=None, max_length=80)
+
+
+class SensorLocation(BaseModel):
+    sensor_id: str = Field(min_length=1, max_length=512)
+    floor: int = Field(ge=0, le=5)
+    room: str = Field(default="", max_length=60)
+    x: float | None = Field(default=None, ge=0, le=100)
+    y: float | None = Field(default=None, ge=0, le=100)
 
 
 remote_readings: dict[str, dict] = {}
@@ -809,6 +937,28 @@ def rename_sensor(rename: SensorRename) -> dict:
     return {"ok": True, "name": name}
 
 
+@app.get("/api/sensors/locations")
+def sensor_locations() -> dict:
+    return {"locations": history_store.sensor_locations()}
+
+
+@app.put("/api/sensors/location")
+def save_sensor_location(location: SensorLocation) -> dict:
+    snapshot = api_state()
+    if not any(sensor["id"] == location.sensor_id for sensor in snapshot["sensors"]):
+        raise HTTPException(status_code=404, detail="Датчик не найден")
+    history_store.set_sensor_location(
+        location.sensor_id, location.floor, location.room.strip(), location.x, location.y
+    )
+    return {"ok": True, "location": history_store.sensor_locations()[location.sensor_id]}
+
+
+@app.delete("/api/sensors/location/{sensor_id:path}")
+def delete_sensor_location(sensor_id: str) -> dict:
+    history_store.delete_sensor_location(sensor_id)
+    return {"ok": True}
+
+
 @app.get("/api/history")
 def api_history(sensor_id: str) -> dict:
     metric = None
@@ -913,6 +1063,13 @@ def remote_reading(reading: RemoteReading) -> dict:
             "received_at": now, "history": history,
             "value_updated_at": value_updated_at,
         }
+        sigma_reporter.submit_reading(
+            f"remote:{stream_id}",
+            remote_readings[stream_id]["meta"]["name"],
+            reading.co2,
+            reading.temp,
+            reading.sent_at or now,
+        )
         if reading.identity_version == 1 and reading.legacy_sensor_id:
             bucket = remote_temp_bucket(reading.temp)
             if bucket is not None and not history_store.sensor_names().get(f"remote:{stream_id}"):
@@ -944,6 +1101,25 @@ def healthz() -> dict:
     snapshot = api_state()
     return {"ok": snapshot["online"] > 0, "sensors": snapshot["count"],
             "online": snapshot["online"]}
+
+
+@app.post("/api/sigma/current")
+def sigma_current() -> dict:
+    """Отправить в SIGMA текущие значения всех доступных датчиков."""
+    snapshot = api_state()
+    readings = [
+        {
+            "sensor_id": sensor["id"],
+            "sensor_name": sensor["meta"].get("name") or sensor["id"],
+            "co2": sensor["co2"],
+            "temperature": sensor["temp"],
+            "measured_at": sensor["last_update"],
+        }
+        for sensor in snapshot["sensors"]
+        if sensor["online"] and sensor["co2"] is not None
+    ]
+    sent = sigma_reporter.send_current(readings)
+    return {"ok": True, "count": len(sent), "readings": sent}
 
 
 @app.get("/remote_agent.py")

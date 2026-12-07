@@ -107,6 +107,7 @@ HID-путь устройства. Перезапуск и смена польз
 | `GET` | `/api/history?sensor_id=...` | сохранённые измерения выбранного датчика за 72 часа |
 | `GET` | `/api/stream` | SSE-поток того же снимка раз в секунду |
 | `GET` | `/healthz` | `{ok, sensors, online}` |
+| `POST` | `/api/sigma/current` | отправить в SIGMA текущее значение каждого доступного датчика |
 | `POST` | `/api/remote/reading` | показание от удалённого агента |
 | `GET` | `/remote_agent.py` | скачать Python-агент |
 | `GET` | `/start_agent.bat` | скачать запускатель для Windows |

@@ -145,12 +145,22 @@
   $("floor-up").addEventListener("click", () => changeFloor(floor + 1));
   $("floor-number").addEventListener("change", (e) => changeFloor(e.target.value));
   $("floor-sensor").addEventListener("change", () => { fillForm(); render(); });
-  function persist() {
+  async function persist() {
     try {
       localStorage.setItem(key, JSON.stringify(assignments));
-      $("floor-feedback").textContent = "Расположение сохранено в этом браузере";
+      const id = $("floor-sensor").value;
+      const assignment = assignments[id];
+      if (id && assignment) {
+        const response = await fetch("api/sensors/location", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sensor_id: id, ...assignment }),
+        });
+        if (!response.ok) throw new Error("location save failed");
+      }
+      $("floor-feedback").textContent = "Расположение сохранено на сервере";
     } catch {
-      $("floor-feedback").textContent = "Хранилище недоступно: назначение действует до закрытия страницы";
+      $("floor-feedback").textContent = "Не удалось сохранить расположение на сервере";
     }
     render();
   }
@@ -165,9 +175,14 @@
     persist();
   });
   $("floor-remove").addEventListener("click", () => {
-    delete assignments[$("floor-sensor").value];
-    persist();
-    $("floor-feedback").textContent = "Датчик убран со схемы";
+    const id = $("floor-sensor").value;
+    delete assignments[id];
+    try { localStorage.setItem(key, JSON.stringify(assignments)); } catch {}
+    fetch(`api/sensors/location/${encodeURIComponent(id)}`, { method: "DELETE" })
+      .then((response) => { if (!response.ok) throw new Error("location delete failed"); })
+      .then(() => { $("floor-feedback").textContent = "Датчик убран со схемы"; })
+      .catch(() => { $("floor-feedback").textContent = "Не удалось удалить расположение на сервере"; });
+    render();
     fillForm();
   });
   window.addEventListener("montorco:state", (event) => update(event.detail));
@@ -211,7 +226,11 @@
     changeFloor(floor);
     persist();
   });
-  fetch("api/state").then((r) => r.json()).then(update).catch(() => {
+  fetch("api/sensors/locations").then((r) => r.json()).then((data) => {
+    assignments = { ...assignments, ...(data.locations || {}) };
+    try { localStorage.setItem(key, JSON.stringify(assignments)); } catch {}
+    render();
+  }).catch(() => {}).then(() => fetch("api/state")).then((r) => r.json()).then(update).catch(() => {
     $("floor-summary").textContent = "Нет связи с сервером";
   });
   render();
