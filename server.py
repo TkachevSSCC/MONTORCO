@@ -20,6 +20,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import hid
 from fastapi import FastAPI, HTTPException, Request
@@ -246,6 +247,47 @@ class HistoryStore:
             self.db.execute("DELETE FROM sensor_locations WHERE sensor_id = ?", (sensor_id,))
             self.db.commit()
 
+    def merge_remote_streams(self, sensor_id: str) -> None:
+        """Перенести историю и настройки старых потоков в базовый ID."""
+        base_id = f"remote:{sensor_id}"
+        prefix = f"{base_id}#t%"
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT sensor_id, timestamp, co2, temp FROM readings "
+                "WHERE sensor_id LIKE ?", (prefix,),
+            ).fetchall()
+            if rows:
+                self.db.executemany(
+                    "INSERT INTO readings(sensor_id, timestamp, co2, temp) "
+                    "VALUES (?, ?, ?, ?)",
+                    [(f"remote:{sensor_id}", row[1], row[2], row[3]) for row in rows],
+                )
+                self.db.execute("DELETE FROM readings WHERE sensor_id LIKE ?", (prefix,))
+            names = self.db.execute(
+                "SELECT name FROM sensor_names WHERE sensor_id LIKE ? ORDER BY sensor_id", (prefix,)
+            ).fetchall()
+            if names and not self.db.execute(
+                "SELECT 1 FROM sensor_names WHERE sensor_id = ?", (base_id,)
+            ).fetchone():
+                custom_name = next((row[0] for row in names if not row[0].startswith("CO₂ датчик ")), names[0][0])
+                self.db.execute(
+                    "INSERT INTO sensor_names(sensor_id, name) VALUES (?, ?)", (base_id, custom_name)
+                )
+            self.db.execute("DELETE FROM sensor_names WHERE sensor_id LIKE ?", (prefix,))
+            locations = self.db.execute(
+                "SELECT floor, room, x, y FROM sensor_locations WHERE sensor_id LIKE ? ORDER BY sensor_id",
+                (prefix,),
+            ).fetchall()
+            if locations and not self.db.execute(
+                "SELECT 1 FROM sensor_locations WHERE sensor_id = ?", (base_id,)
+            ).fetchone():
+                self.db.execute(
+                    "INSERT INTO sensor_locations(sensor_id, floor, room, x, y) VALUES (?, ?, ?, ?, ?)",
+                    (base_id, *locations[0]),
+                )
+            self.db.execute("DELETE FROM sensor_locations WHERE sensor_id LIKE ?", (prefix,))
+            self.db.commit()
+
 
 history_store = HistoryStore(BASE_DIR / "readings.sqlite3")
 
@@ -258,6 +300,8 @@ class SigmaReporter:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sigma")
         self.lock = threading.Lock()
         self.above_threshold: set[str] = set()
+        self.forecast_sent: set[str] = set()
+        self.test_forecast_sent: set[str] = set()
 
     @staticmethod
     def _timestamp(timestamp: float | None) -> datetime:
@@ -265,21 +309,22 @@ class SigmaReporter:
 
     @staticmethod
     def _payload(sensor_id: str, sensor_name: str, co2: int,
-                 temperature: float | None, measured_at: float | None) -> dict:
+                 temperature: float | None, measured_at: float | None,
+                 location: dict | None = None) -> dict:
         return {
             "sensor_id": sensor_id,
             "sensor_name": sensor_name,
             "co2": co2,
             "temperature": temperature,
             "measured_at": SigmaReporter._timestamp(measured_at).isoformat(),
+            "location": location,
         }
 
     def submit_reading(self, sensor_id: str, sensor_name: str, co2: int | None,
                        temperature: float | None, measured_at: float | None,
-                       alert: bool = True) -> None:
+                       alert: bool = True, location: dict | None = None) -> None:
         if co2 is None:
             return
-        payload = self._payload(sensor_id, sensor_name, co2, temperature, measured_at)
         with self.lock:
             was_above = sensor_id in self.above_threshold
             is_above = co2 > SIGMA_CO2_THRESHOLD
@@ -288,8 +333,18 @@ class SigmaReporter:
             else:
                 self.above_threshold.discard(sensor_id)
         if alert and is_above and not was_above:
+            custom_name = history_store.sensor_names().get(sensor_id, sensor_name)
+            location = history_store.sensor_locations().get(sensor_id, location)
+            payload = self._payload(sensor_id, custom_name, co2, temperature, measured_at, location)
+            payload.update({
+                "event_type": "co2_threshold_exceeded",
+                "severity": "warning",
+                "threshold": SIGMA_CO2_THRESHOLD,
+                "unit": "ppm",
+                "message": f"{custom_name}: CO₂ {co2} ppm превышает порог {SIGMA_CO2_THRESHOLD} ppm. Проветрите помещение.",
+            })
             self.executor.submit(
-                self._send, "Превышение CO₂ выше 1400 ppm", payload, measured_at
+                self._send, f"Превышение CO₂ выше {SIGMA_CO2_THRESHOLD} ppm", payload, measured_at
             )
 
     def _send(self, description: str, payload: dict,
@@ -307,7 +362,7 @@ class SigmaReporter:
                 continue
             payload = self._payload(
                 reading["sensor_id"], reading["sensor_name"], reading["co2"],
-                reading["temperature"], reading["measured_at"],
+                reading["temperature"], reading["measured_at"], reading.get("location"),
             )
             futures.append(self.executor.submit(
                 self._send, "Текущее значение CO₂ по запросу", payload,
@@ -317,6 +372,75 @@ class SigmaReporter:
         for future in futures:
             future.result()
         return submitted
+
+    def submit_periodic(self, readings: list[dict]) -> None:
+        for reading in readings:
+            if reading["co2"] is None:
+                continue
+            payload = self._payload(
+                reading["sensor_id"], reading["sensor_name"], reading["co2"],
+                reading["temperature"], reading["measured_at"], reading.get("location"),
+            )
+            self.executor.submit(
+                self._send, "Показание датчика CO₂", payload, reading["measured_at"]
+            )
+
+    def submit_forecast_events(self, events: list[dict]) -> None:
+        """Отправить новые прогнозы один раз до исчезновения прогноза."""
+        active_ids = {event["id"] for event in events}
+        with self.lock:
+            self.forecast_sent.intersection_update(active_ids)
+            new_events = [event for event in events if event["id"] not in self.forecast_sent]
+            self.forecast_sent.update(active_ids)
+        for event in new_events:
+            payload = {
+                "event_type": event["event_type"],
+                "severity": event["severity"],
+                "sensor_id": event["sensor_id"],
+                "sensor_name": event["sensor_name"],
+                "co2": event["co2"],
+                "threshold": event["threshold"],
+                "unit": event["unit"],
+                "growth_ppm_per_minute": event["growth_ppm_per_minute"],
+                "minutes_to_threshold": event["minutes_to_threshold"],
+                "predicted_at": self._timestamp(event["predicted_at"]).isoformat(),
+                "measured_at": self._timestamp(event["measured_at"]).isoformat(),
+                "trend_fit": event["trend_fit"],
+                "schedule": event["schedule"],
+                "location": event.get("location"),
+                "message": event["message"],
+            }
+            self.executor.submit(
+                self._send, "Прогнозируемое превышение CO₂", payload, event["measured_at"]
+            )
+
+    def submit_test_forecast_events(self, events: list[dict]) -> None:
+        """Отправить тестовые прогнозы один раз до исчезновения прогноза."""
+        active_ids = {event["id"] for event in events}
+        with self.lock:
+            self.test_forecast_sent.intersection_update(active_ids)
+            new_events = [event for event in events if event["id"] not in self.test_forecast_sent]
+            self.test_forecast_sent.update(active_ids)
+        for event in new_events:
+            payload = {
+                "event_type": event["event_type"],
+                "severity": event["severity"],
+                "sensor_id": event["sensor_id"],
+                "sensor_name": event["sensor_name"],
+                "co2": event["co2"],
+                "threshold": event["threshold"],
+                "unit": event["unit"],
+                "growth_ppm_per_minute": event["growth_ppm_per_minute"],
+                "minutes_to_threshold": event["minutes_to_threshold"],
+                "predicted_at": self._timestamp(event["predicted_at"]).isoformat(),
+                "measured_at": self._timestamp(event["measured_at"]).isoformat(),
+                "trend_fit": event["trend_fit"],
+                "location": event.get("location"),
+                "message": event["message"],
+            }
+            self.executor.submit(
+                self._send, "Тестовый прогнозируемый рост CO₂", payload, event["measured_at"]
+            )
 
 
 sigma_reporter = SigmaReporter()
@@ -596,127 +720,12 @@ class SensorLocation(BaseModel):
     y: float | None = Field(default=None, ge=0, le=100)
 
 
+class SigmaPeriodicSetting(BaseModel):
+    enabled: bool
+
+
 remote_readings: dict[str, dict] = {}
 remote_lock = threading.Lock()
-
-
-def remote_temp_bucket(temp: float | None) -> int | None:
-    """Группирует показания удалённых датчиков по устойчивой температуре."""
-    return None if temp is None else int(temp + 0.5)
-
-
-def split_remote_history(sensor_id: str, history: list[list]) -> list[str]:
-    """Разделяет ранее смешанную историю, если в ней видны разные датчики."""
-    groups: dict[int, list[list]] = {}
-    for point in history:
-        bucket = remote_temp_bucket(point[2])
-        if bucket is not None:
-            groups.setdefault(bucket, []).append(point)
-    if len(groups) < 2:
-        return []
-
-    keys = []
-    history_store.delete_sensor(f"remote:{sensor_id}")
-    for bucket, points in sorted(groups.items()):
-        key = f"{sensor_id}#t{bucket}"
-        keys.append(key)
-        for point in points:
-            history_store.append(f"remote:{key}", point)
-    return keys
-
-
-def remote_stream_key(sensor_id: str, temp: float | None, history: list[list]) -> str:
-    """Возвращает отдельный ключ потока, не меняя протокол агента."""
-    variants = [key for key in remote_readings if key.startswith(f"{sensor_id}#t")]
-    if not variants:
-        variants = split_remote_history(sensor_id, history)
-        if variants:
-            base = remote_readings.pop(sensor_id, None)
-            if base:
-                for key in variants:
-                    bucket = int(key.rsplit("#t", 1)[1])
-                    points = [point for point in history
-                              if remote_temp_bucket(point[2]) == bucket]
-                    remote_readings[key] = {
-                        **base,
-                        "sensor_id": key,
-                        "history": points,
-                        "co2": points[-1][1] if points else None,
-                        "temp": points[-1][2] if points else None,
-                    }
-    if not variants:
-        return sensor_id
-    bucket = remote_temp_bucket(temp)
-    if bucket is not None:
-        matching = f"{sensor_id}#t{bucket}"
-        if matching in remote_readings:
-            return matching
-    return variants[0]
-
-
-def named_3307_stream(sensor_id: str, names: dict[str, str]) -> str | None:
-    prefix = f"remote:{sensor_id}#t"
-    for key, name in names.items():
-        if key.startswith(prefix) and "3307" in name:
-            return key.removeprefix("remote:")
-    return None
-
-
-def split_3307_snapshots(item: dict, names: dict[str, str]) -> list[dict]:
-    """Показывает разные потоки одного HID-идентификатора отдельно на сайте."""
-    groups: dict[int, list[list]] = {}
-    for point in item["history"]:
-        bucket = remote_temp_bucket(point[2])
-        if bucket is not None:
-            groups.setdefault(bucket, []).append(point)
-    if len(groups) < 2:
-        return [remote_snapshot(item)]
-
-    base_id = item["sensor_id"].split("#t", 1)[0]
-    base_is_3307 = any(
-        key.startswith(f"remote:{base_id}#t") and "3307" in name
-        for key, name in names.items()
-    )
-    named_buckets = {
-        int(key.rsplit("#t", 1)[1])
-        for key in names
-        if key.startswith(f"remote:{base_id}#t") and "3307" in names[key]
-    }
-    excluded_buckets = {
-        int(key.rsplit("#t", 1)[1])
-        for key in names
-        if key.startswith(f"remote:{base_id}#t") and "3312" in names[key]
-    }
-    if named_buckets or excluded_buckets:
-        groups = {bucket: history for bucket, history in groups.items()
-                  if bucket not in excluded_buckets}
-    groups = {
-        bucket: history for bucket, history in groups.items()
-        if history and time.time() - history[-1][0] <= REMOTE_VALUE_STALE_AFTER
-    }
-    snapshots = []
-    for bucket, history in sorted(groups.items()):
-        stream_name = names.get(f"remote:{base_id}#t{bucket}")
-        if not stream_name:
-            stream_name = "CO₂ НГУ 3307" if base_is_3307 else item["meta"].get("name") or "CO₂ датчик"
-        stream_name = stream_name.replace("CO₂  ", "CO₂ ")
-        stream = {**item, "sensor_id": f"{base_id}#t{bucket}",
-                  "co2": history[-1][1], "temp": history[-1][2],
-                  "history": history,
-                  "meta": {**item["meta"],
-                           "name": f"{stream_name} · поток {bucket} °C"}}
-        snapshots.append(remote_snapshot(stream))
-    return snapshots
-
-
-def is_3307_sensor(item: dict, custom_name: str | None = None) -> bool:
-    name = str(item.get("meta", {}).get("name", ""))
-    return "3307" in name or "3307" in str(custom_name or "")
-
-
-def is_named_remote_sensor(item: dict, custom_name: str | None = None) -> bool:
-    name = str(custom_name or item.get("meta", {}).get("name", "")).strip()
-    return bool(name) and not name.startswith("CO₂ датчик ")
 
 
 def split_metric_history(history: list, metric: str) -> list:
@@ -780,79 +789,121 @@ def disambiguate_sensor_names(sensors: list[dict]) -> list[dict]:
     return result
 
 
-def physical_sensor_key(sensor: dict) -> str:
-    """Возвращает ключ физического прибора для потоков, показанных отдельно."""
-    if sensor.get("meta", {}).get("identity_version") == 2:
-        return sensor["id"]
-    if "#t" in sensor["id"]:
-        base_id = sensor["id"].split("#t", 1)[0]
-        name = str(sensor.get("meta", {}).get("name") or "")
-        for model in ("3307", "3312", "3318"):
-            if model in name:
-                return f"{base_id}#{model}"
-        return base_id
-    name = str(sensor.get("meta", {}).get("name") or "").strip()
-    name = name.split(" · поток", 1)[0].strip()
-    if " · " in name and "#T" in name.rsplit(" · ", 1)[1].upper():
-        name = name.rsplit(" · ", 1)[0].strip()
-    return name or sensor["id"].split("#t", 1)[0]
+NSU_TIMEZONE = ZoneInfo("Asia/Novosibirsk")
+# Расписание звонков https://table.nsu.ru/; каждый блок длится 45 минут.
+NSU_LESSON_STARTS = ((9, 0), (10, 50), (12, 40), (14, 30), (16, 20), (18, 10), (20, 0))
 
 
-def merge_physical_sensors(sensors: list[dict]) -> list[dict]:
-    """Объединяет несколько потоков одного удалённого физического прибора."""
-    groups: dict[str, list[dict]] = {}
-    result: list[dict] = []
-    for sensor in sensors:
-        if sensor["id"].startswith("remote:") and "#t" in sensor["id"]:
-            groups.setdefault(physical_sensor_key(sensor), []).append(sensor)
-        else:
-            result.append(sensor)
+def nsu_teaching_block(now: float) -> dict | None:
+    """Текущий учебный блок; во время перерывов и в воскресенье — None."""
+    local = datetime.fromtimestamp(now, NSU_TIMEZONE)
+    if local.weekday() == 6:
+        return None
+    for number, (hour, minute) in enumerate(NSU_LESSON_STARTS, 1):
+        start = local.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+        for part, offset in enumerate((0, 50 * 60), 1):
+            block_start = start + offset
+            block_end = block_start + 45 * 60
+            if block_start <= now < block_end:
+                return {"lesson": number, "part": part, "start": block_start, "end": block_end}
+    return None
 
-    for key, streams in groups.items():
-        if len(streams) == 1:
-            result.append(streams[0])
-            continue
-        if key.endswith("#3307"):
-            result.extend(streams)
-            continue
-        latest = max(streams, key=lambda sensor: sensor.get("last_update") or 0)
-        history = sorted(
-            (point for sensor in streams for point in sensor.get("history", [])),
-            key=lambda point: point[0],
-        )
-        co2_points = [point for point in history if point[1] is not None]
-        temp_points = [point for point in history if point[2] is not None]
-        co2_values = [point[1] for point in co2_points]
-        temp_values = [point[2] for point in temp_points]
-        co2 = co2_points[-1][1] if co2_points else None
-        temp = temp_points[-1][2] if temp_points else None
-        verdict_code, verdict = classify(co2)
-        name = latest["meta"].get("name", "CO₂ датчик")
-        name = name.split(" · поток", 1)[0].strip()
-        measurement_at = history[-1][0] if history else 0
-        measurement_online = bool(measurement_at and time.time() - measurement_at <= REMOTE_VALUE_STALE_AFTER)
-        merged = {
-            **latest,
-            "id": f"remote:{key.removeprefix('remote:')}",
-            "meta": {**latest["meta"], "name": name},
-            "co2": co2,
-            "temp": temp,
-            "online": latest["online"] and measurement_online,
-            "error": None if latest["online"] and measurement_online else "показания не меняются",
-            "verdict": verdict,
-            "verdict_code": verdict_code,
-            "stats": {
-                "co2_min": min(co2_values) if co2_values else None,
-                "co2_max": max(co2_values) if co2_values else None,
-                "co2_avg": round(sum(co2_values) / len(co2_values)) if co2_values else None,
-                "samples": len(co2_values),
-                "temp_min": min(temp_values) if temp_values else None,
-                "temp_max": max(temp_values) if temp_values else None,
-            },
-            "history": history[-600:],
-        }
-        result.append(merged)
-    return result
+
+def forecast_co2_event(sensor: dict, now: float) -> dict | None:
+    """Локальный прогноз роста в пределах текущего учебного блока НГУ."""
+    block = nsu_teaching_block(now)
+    if block is None:
+        return None
+    co2 = sensor.get("co2")
+    if not sensor.get("online") or co2 is None or co2 >= SIGMA_CO2_THRESHOLD:
+        return None
+    points = sorted({
+        point[0]: point[1] for point in sensor.get("history", [])
+        if max(now - 300, block["start"]) <= point[0] <= now and point[1] is not None
+    }.items())
+    if len(points) < 10 or points[-1][0] - points[0][0] < 120 or now - points[-1][0] > 30:
+        return None
+    xs = [(timestamp - points[0][0]) / 60 for timestamp, _ in points]
+    ys = [value for _, value in points]
+    mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+    variance_x = sum((x - mean_x) ** 2 for x in xs)
+    variance_y = sum((y - mean_y) ** 2 for y in ys)
+    if not variance_x or not variance_y:
+        return None
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / variance_x
+    residual = sum((y - (mean_y + slope * (x - mean_x))) ** 2 for x, y in zip(xs, ys))
+    fit = max(0.0, 1 - residual / variance_y)
+    if slope < 5 or fit < 0.8:
+        return None
+    minutes = (SIGMA_CO2_THRESHOLD - co2) / slope
+    if not 0 < minutes <= 10 or now + minutes * 60 >= block["end"]:
+        return None
+    return {
+        "id": f"co2_forecast:{sensor['id']}",
+        "event_type": "co2_threshold_predicted",
+        "severity": "warning",
+        "sensor_id": sensor["id"],
+        "sensor_name": sensor["meta"].get("name") or sensor["id"],
+        "co2": co2,
+        "threshold": SIGMA_CO2_THRESHOLD,
+        "unit": "ppm",
+        "growth_ppm_per_minute": round(slope, 1),
+        "minutes_to_threshold": round(minutes, 1),
+        "predicted_at": now + minutes * 60,
+        "measured_at": points[-1][0],
+        "trend_fit": round(fit, 3),
+        "schedule": {
+            "lesson": block["lesson"], "part": block["part"],
+            "block_ends_at": block["end"], "timezone": "Asia/Novosibirsk",
+            "source": "https://table.nsu.ru/",
+        },
+        "message": "Возможное превышение CO₂ до ближайшего перерыва. Рекомендуется проветрить помещение.",
+    }
+
+
+def forecast_co2_test_event(sensor: dict, now: float) -> dict | None:
+    """Тестовый прогноз роста CO₂ без привязки к расписанию пар."""
+    co2 = sensor.get("co2")
+    if not sensor.get("online") or co2 is None or co2 >= SIGMA_CO2_THRESHOLD:
+        return None
+    points = sorted({
+        point[0]: point[1] for point in sensor.get("history", [])
+        if now - 300 <= point[0] <= now and point[1] is not None
+    }.items())
+    if len(points) < 10 or points[-1][0] - points[0][0] < 120 or now - points[-1][0] > 30:
+        return None
+    xs = [(timestamp - points[0][0]) / 60 for timestamp, _ in points]
+    ys = [value for _, value in points]
+    mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+    variance_x = sum((x - mean_x) ** 2 for x in xs)
+    variance_y = sum((y - mean_y) ** 2 for y in ys)
+    if not variance_x or not variance_y:
+        return None
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / variance_x
+    residual = sum((y - (mean_y + slope * (x - mean_x))) ** 2 for x, y in zip(xs, ys))
+    fit = max(0.0, 1 - residual / variance_y)
+    if slope < 5 or fit < 0.8:
+        return None
+    minutes = (SIGMA_CO2_THRESHOLD - co2) / slope
+    if not 0 < minutes <= 10:
+        return None
+    return {
+        "id": f"co2_forecast_test:{sensor['id']}",
+        "event_type": "co2_threshold_predicted_test",
+        "severity": "warning",
+        "sensor_id": sensor["id"],
+        "sensor_name": sensor["meta"].get("name") or sensor["id"],
+        "co2": co2,
+        "threshold": SIGMA_CO2_THRESHOLD,
+        "unit": "ppm",
+        "growth_ppm_per_minute": round(slope, 1),
+        "minutes_to_threshold": round(minutes, 1),
+        "predicted_at": now + minutes * 60,
+        "measured_at": points[-1][0],
+        "trend_fit": round(fit, 3),
+        "location": history_store.sensor_locations().get(sensor["id"]),
+        "message": "Тестовый прогноз: CO₂ может превысить порог в ближайшие 10 минут.",
+    }
 
 
 manager = SensorManager()
@@ -866,6 +917,27 @@ def api_state() -> dict:
     local = manager.snapshot()
     with remote_lock:
         now = time.time()
+        normalized_remote = {}
+        for item in remote_readings.values():
+            base_id = item["sensor_id"].split("#t", 1)[0]
+            previous = normalized_remote.get(base_id)
+            if previous:
+                latest = item if item["received_at"] >= previous["received_at"] else previous
+                history = sorted(previous["history"] + item["history"], key=lambda point: point[0])
+                normalized_remote[base_id] = {
+                    **latest,
+                    "sensor_id": base_id,
+                    "meta": {**latest["meta"], "name": latest["meta"].get("name", "CO₂ датчик").split(" · поток", 1)[0]},
+                    "history": history[-MAX_POINTS:],
+                }
+            else:
+                normalized_remote[base_id] = {
+                    **item,
+                    "sensor_id": base_id,
+                    "meta": {**item["meta"], "name": item["meta"].get("name", "CO₂ датчик").split(" · поток", 1)[0]},
+                }
+        remote_readings.clear()
+        remote_readings.update(normalized_remote)
         expired = [sensor_id for sensor_id, item in remote_readings.items()
                    if now - item["received_at"] > DEVICE_RETENTION_SECONDS]
         for sensor_id in expired:
@@ -888,17 +960,27 @@ def api_state() -> dict:
             sensor["meta"] = {**sensor["meta"], "name": custom_names[sensor["id"]]}
     sensors = disambiguate_sensor_names(sensors)
     sensors.sort(key=lambda sensor: (not sensor["online"], sensor["meta"]["product"]))
-    physical = {}
+    forecast_events = []
+    test_forecast_events = []
+    locations = history_store.sensor_locations()
     for sensor in sensors:
-        key = physical_sensor_key(sensor)
-        current = physical.get(key)
-        if current is None or sensor["online"]:
-            physical[key] = sensor["online"]
+        event = forecast_co2_event(sensor, time.time())
+        if event:
+            event["location"] = locations.get(sensor["id"])
+            forecast_events.append(event)
+        test_event = forecast_co2_test_event(sensor, time.time())
+        if test_event:
+            test_forecast_events.append(test_event)
+    sigma_reporter.submit_forecast_events(forecast_events)
+    sigma_reporter.submit_test_forecast_events(test_forecast_events)
     return {
         "time": time.time(),
-        "count": len(physical),
-        "online": sum(1 for online in physical.values() if online),
+        "count": len(sensors),
+        "online": sum(1 for sensor in sensors if sensor["online"]),
         "stream_count": len(remote) + len(local["sensors"]),
+        "co2_threshold": SIGMA_CO2_THRESHOLD,
+        "forecast_events": forecast_events,
+        "test_forecast_events": test_forecast_events,
         "sensors": sensors,
     }
 
@@ -972,14 +1054,8 @@ def api_history(sensor_id: str) -> dict:
     if metric and base_sensor_id.startswith("remote:"):
         history = split_metric_history(history_store.load(base_sensor_id), metric)
     elif base_sensor_id.startswith("remote:") and "#t" in base_sensor_id:
-        stream = base_sensor_id.rsplit("#t", 1)
-        try:
-            bucket = int(stream[1])
-        except ValueError:
-            history = history_store.load(sensor_id, max_points=5400)
-        else:
-            history = [point for point in history_store.load_prefix(f"{stream[0]}#t")
-                       if remote_temp_bucket(point[2]) == bucket]
+        base_id = base_sensor_id.split("#t", 1)[0]
+        history = history_store.load(base_id, max_points=5400)
     elif base_sensor_id.startswith("remote:") and "#" in base_sensor_id:
         physical_id = base_sensor_id.rsplit("#", 1)[0]
         history = history_store.load_prefix(f"{physical_id}#")
@@ -1006,32 +1082,14 @@ def remote_reading(reading: RemoteReading) -> dict:
             del remote_readings[sensor_id]
         for sensor_id in expired:
             history_store.delete_sensor(f"remote:{sensor_id}")
-        names = history_store.sensor_names()
-        has_named_3307 = any(
-            key.startswith(f"remote:{reading.sensor_id}#t") and "3307" in name
-            for key, name in names.items()
-        )
-        if reading.identity_version == 2:
-            stream_id = reading.sensor_id
-        elif has_named_3307 and remote_temp_bucket(reading.temp) is not None:
-            stream_id = f"{reading.sensor_id}#t{remote_temp_bucket(reading.temp)}"
-        else:
-            stream_id = reading.sensor_id
+        stream_id = reading.sensor_id
+        history_store.merge_remote_streams(reading.sensor_id)
         history = history_store.load(f"remote:{stream_id}")
-        if reading.identity_version == 1 and stream_id == reading.sensor_id:
-            stream_id = remote_stream_key(reading.sensor_id, reading.temp, history)
         item = remote_readings.get(stream_id)
         history = item["history"] if item else history_store.load(f"remote:{stream_id}")
         if item:
             history = item["history"]
         previous = item or {}
-        named_history = []
-        for named_id, name in names.items():
-            if (reading.identity_version == 1 and named_id.startswith(f"remote:{reading.sensor_id}#t")
-                    and "3312" in name):
-                named_history.extend(history_store.load(named_id))
-        if not item and named_history:
-            history = sorted(named_history, key=lambda point: point[0])
         if not item and history:
             previous = {"co2": history[-1][1], "temp": history[-1][2]}
         value_changed = (not history and not item) or (
@@ -1039,8 +1097,7 @@ def remote_reading(reading: RemoteReading) -> dict:
         )
         value_updated_at = (
             now if value_changed else
-            (item or {}).get("value_updated_at",
-                     max((point[0] for point in named_history), default=history[-1][0] if history else now))
+            (item or {}).get("value_updated_at", history[-1][0] if history else now)
         )
         if (reading.co2 is not None and value_changed
                 and (not history or now - history[-1][0] >= 1)):
@@ -1070,14 +1127,6 @@ def remote_reading(reading: RemoteReading) -> dict:
             reading.temp,
             reading.sent_at or now,
         )
-        if reading.identity_version == 1 and reading.legacy_sensor_id:
-            bucket = remote_temp_bucket(reading.temp)
-            if bucket is not None and not history_store.sensor_names().get(f"remote:{stream_id}"):
-                legacy_name = history_store.sensor_names().get(
-                    f"remote:{reading.legacy_sensor_id}#t{bucket}"
-                )
-                if legacy_name:
-                    history_store.set_sensor_name(f"remote:{stream_id}", legacy_name)
     return {"ok": True}
 
 
@@ -1103,21 +1152,56 @@ def healthz() -> dict:
             "online": snapshot["online"]}
 
 
-@app.post("/api/sigma/current")
-def sigma_current() -> dict:
-    """Отправить в SIGMA текущие значения всех доступных датчиков."""
-    snapshot = api_state()
-    readings = [
-        {
+def current_sigma_readings(snapshot: dict) -> list[dict]:
+    locations = history_store.sensor_locations()
+    readings = []
+    for sensor in snapshot["sensors"]:
+        if not sensor["online"] or sensor["co2"] is None:
+            continue
+        readings.append({
             "sensor_id": sensor["id"],
             "sensor_name": sensor["meta"].get("name") or sensor["id"],
             "co2": sensor["co2"],
             "temperature": sensor["temp"],
             "measured_at": sensor["last_update"],
-        }
-        for sensor in snapshot["sensors"]
-        if sensor["online"] and sensor["co2"] is not None
-    ]
+            "location": locations.get(sensor["id"]),
+        })
+    return readings
+
+
+def sigma_periodic_loop() -> None:
+    while True:
+        if sigma_periodic_enabled.is_set():
+            try:
+                sigma_reporter.submit_periodic(current_sigma_readings(api_state()))
+            except Exception as exc:
+                print(f"SIGMA: не удалось сформировать периодическую отправку: {exc}", flush=True)
+        time.sleep(5)
+
+
+sigma_periodic_enabled = threading.Event()
+sigma_periodic_enabled.set()
+threading.Thread(target=sigma_periodic_loop, daemon=True, name="sigma-periodic").start()
+
+
+@app.get("/api/sigma/periodic")
+def sigma_periodic_status() -> dict:
+    return {"enabled": sigma_periodic_enabled.is_set()}
+
+
+@app.put("/api/sigma/periodic")
+def set_sigma_periodic(setting: SigmaPeriodicSetting) -> dict:
+    if setting.enabled:
+        sigma_periodic_enabled.set()
+    else:
+        sigma_periodic_enabled.clear()
+    return {"enabled": sigma_periodic_enabled.is_set()}
+
+
+@app.post("/api/sigma/current")
+def sigma_current() -> dict:
+    """Отправить в SIGMA текущие значения всех доступных датчиков."""
+    readings = current_sigma_readings(api_state())
     sent = sigma_reporter.send_current(readings)
     return {"ok": True, "count": len(sent), "readings": sent}
 

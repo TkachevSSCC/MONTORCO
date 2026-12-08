@@ -58,7 +58,10 @@
   const name = (s) => s.meta?.name || "CO₂ датчик";
 
   function fillForm() {
-    const assignment = assignments[$("floor-sensor").value];
+    const id = $("floor-sensor").value;
+    const sensor = sensors.find((item) => item.id === id);
+    const assignment = assignments[id];
+    $("floor-name").value = sensor?.meta?.name || "";
     $("floor-assignment").value = validFloor(assignment?.floor) ? assignment.floor : floor;
     $("floor-room").value = assignment?.room || "";
   }
@@ -130,6 +133,7 @@
       fillForm();
     }
     $("floor-save").disabled = !sensors.length;
+    $("floor-name-save").disabled = !sensors.length;
     $("floor-remove").disabled = !sensors.length;
     $("floor-place").disabled = !sensors.length;
     render();
@@ -145,6 +149,30 @@
   $("floor-up").addEventListener("click", () => changeFloor(floor + 1));
   $("floor-number").addEventListener("change", (e) => changeFloor(e.target.value));
   $("floor-sensor").addEventListener("change", () => { fillForm(); render(); });
+  $("floor-name-save").addEventListener("click", async () => {
+    const id = $("floor-sensor").value;
+    if (!id) {
+      $("floor-feedback").textContent = "Сначала выберите датчик";
+      return;
+    }
+    try {
+      const response = await fetch("api/sensors/name", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sensor_id: id, name: $("floor-name").value.trim() }),
+      });
+      if (!response.ok) throw new Error("name save failed");
+      $("floor-feedback").textContent = "Имя датчика сохранено";
+      const stateResponse = await fetch("api/state");
+      if (stateResponse.ok) {
+        const snapshot = await stateResponse.json();
+        update(snapshot);
+        window.dispatchEvent(new CustomEvent("montorco:name-updated", { detail: snapshot }));
+      }
+    } catch {
+      $("floor-feedback").textContent = "Не удалось сохранить имя датчика";
+    }
+  });
   async function persist() {
     try {
       localStorage.setItem(key, JSON.stringify(assignments));

@@ -6,6 +6,8 @@
 
   const el = {
     conn: $("conn"),
+    sigmaToggle: $("sigma-toggle"),
+    sigmaToggleState: $("sigma-toggle-state"),
     co2: $("co2-value"),
     readingLabel: $("reading-label"),
     readingUnit: $("reading-unit"),
@@ -29,7 +31,6 @@
     chartEmpty: $("chart-empty"),
     periodButtons: document.querySelectorAll(".period-button"),
     sensors: $("sensors"),
-    sensorsHeading: document.querySelector("#sensors").previousElementSibling.querySelector("h2"),
     sensorsNote: $("sensors-note"),
   };
 
@@ -40,9 +41,40 @@
   let chartHistory = [];
   let historySensorId = null;
   let chartPeriod = 259200;
-  const alertStarted = new Map();
-  const alertDismissed = new Set();
-  const ALERT_TTL_MS = 60 * 1000;
+
+  function renderSigmaToggle(enabled) {
+    el.sigmaToggle.setAttribute("aria-pressed", String(enabled));
+    el.sigmaToggle.classList.toggle("is-enabled", enabled);
+    el.sigmaToggle.classList.toggle("is-disabled", !enabled);
+    el.sigmaToggleState.textContent = enabled ? "вкл." : "выкл.";
+    el.sigmaToggle.title = enabled
+      ? "Выключить периодическую отправку в Сигму"
+      : "Включить периодическую отправку в Сигму";
+  }
+
+  el.sigmaToggle.addEventListener("click", async () => {
+    const enabled = el.sigmaToggle.getAttribute("aria-pressed") !== "true";
+    el.sigmaToggle.disabled = true;
+    try {
+      const response = await fetch("api/sigma/periodic", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!response.ok) throw new Error("sigma setting update failed");
+      const result = await response.json();
+      renderSigmaToggle(result.enabled);
+    } catch {
+      el.sigmaToggle.title = "Не удалось изменить настройку отправки в Сигму";
+    } finally {
+      el.sigmaToggle.disabled = false;
+    }
+  });
+
+  fetch("api/sigma/periodic")
+    .then((response) => response.json())
+    .then((result) => renderSigmaToggle(result.enabled))
+    .catch(() => {});
 
   // ───────────────────────── форматирование ─────────────────────────
   const nf = new Intl.NumberFormat("ru-RU");
@@ -175,23 +207,31 @@
   }
 
   function renderAlerts() {
-    const now = Date.now();
+    const forecasts = state?.forecast_events || [];
+    $("forecast-card").hidden = forecasts.length === 0;
+    const forecastContainer = $("forecast-alerts");
+    forecastContainer.replaceChildren();
+    for (const event of forecasts) {
+      const item = document.createElement("div");
+      item.className = "alert-item";
+      const copy = document.createElement("div");
+      copy.className = "alert-copy";
+      const name = document.createElement("strong");
+      name.textContent = event.sensor_name;
+      const description = document.createElement("span");
+      const predictedTime = new Date(event.predicted_at * 1000).toLocaleTimeString("ru-RU", { timeZone: "Asia/Novosibirsk", hour: "2-digit", minute: "2-digit" });
+      description.textContent = `При сохранении роста CO₂ порог ${event.threshold} ppm будет достигнут примерно через ${event.minutes_to_threshold} мин (${predictedTime}, Новосибирск), до ближайшего перерыва.`;
+      const advice = document.createElement("span");
+      advice.textContent = `Пара ${event.schedule.lesson}, часть ${event.schedule.part}. Рост ${event.growth_ppm_per_minute} ppm/мин. Проветрите помещение.`;
+      copy.append(name, description, advice);
+      const value = document.createElement("b");
+      value.textContent = `${fmtInt(event.co2)} ppm`;
+      item.append(copy, value);
+      forecastContainer.append(item);
+    }
+    const threshold = state?.co2_threshold ?? 1400;
     const alerts = (state?.sensors || [])
-      .filter((sensor) => {
-        const high = Number.isFinite(sensor.co2) && sensor.co2 > 1400;
-        if (!high) {
-          alertStarted.delete(sensor.id);
-          alertDismissed.delete(sensor.id);
-          return false;
-        }
-        if (alertDismissed.has(sensor.id)) return false;
-        if (!alertStarted.has(sensor.id)) alertStarted.set(sensor.id, now);
-        if (now - alertStarted.get(sensor.id) >= ALERT_TTL_MS) {
-          alertDismissed.add(sensor.id);
-          return false;
-        }
-        return true;
-      })
+      .filter((sensor) => sensor.online && Number.isFinite(sensor.co2) && sensor.co2 > threshold)
       .sort((a, b) => b.co2 - a.co2);
     el.alerts.replaceChildren();
     el.alertsCard.hidden = alerts.length === 0;
@@ -204,7 +244,9 @@
       name.textContent = sensorName(sensor);
       const time = document.createElement("span");
       time.textContent = `измерение ${alertTime(sensor.last_update)}`;
-      copy.append(name, time);
+      const message = document.createElement("span");
+      message.textContent = `Превышен порог ${threshold} ppm. Проветрите помещение.`;
+      copy.append(name, time, message);
       const value = document.createElement("b");
       value.textContent = `${fmtInt(sensor.co2)} ppm`;
       item.append(copy, value);
@@ -420,10 +462,6 @@
       const name = document.createElement("div");
       name.className = "sensor-name";
       name.textContent = sensorName(s);
-      name.addEventListener("dblclick", (event) => {
-        event.stopPropagation();
-        renameSensor(s);
-      });
 
       const st = document.createElement("div");
       st.className = `sensor-state ${s.online ? "online" : "offline"}`;
@@ -460,27 +498,6 @@
 
       card.append(top, values, lastMessage, path);
       el.sensors.append(card);
-    }
-  }
-
-  async function renameSensor(sensor) {
-    const currentName = sensorName(sensor);
-    const entered = window.prompt("Новое имя датчика. Оставьте поле пустым для сброса имени.", currentName);
-    if (entered === null) return;
-
-    try {
-      const response = await fetch("api/sensors/name", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sensor_id: sensor.id, name: entered }),
-      });
-      if (!response.ok) throw new Error("Не удалось сохранить имя");
-      const stateResponse = await fetch("api/state");
-      if (!stateResponse.ok) throw new Error("Не удалось обновить список датчиков");
-      const updated = await stateResponse.json();
-      render(updated);
-    } catch (error) {
-      window.alert("Не удалось переименовать датчик. Повторите попытку.");
     }
   }
 
@@ -544,6 +561,8 @@
     window.dispatchEvent(new CustomEvent("montorco:state", { detail: snapshot }));
   }
 
+  window.addEventListener("montorco:name-updated", (event) => render(event.detail));
+
   el.sensorPicker.addEventListener("change", () => {
     selectedSensorId = el.sensorPicker.value;
     localStorage.setItem("montorco-selected-sensor", selectedSensorId);
@@ -560,11 +579,6 @@
     });
   });
 
-
-  el.sensorsHeading.addEventListener("dblclick", () => {
-    const sensor = primary || state?.sensors?.[0];
-    if (sensor) renameSensor(sensor);
-  });
 
   // ───────────────────────── поток данных ─────────────────────────
   function apply(data) {

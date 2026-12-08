@@ -21,6 +21,10 @@
       <span class="conn-dot"></span>
       <span class="conn-text">подключение…</span>
     </div>
+    <button class="sigma-toggle" id="sigma-toggle" type="button" aria-pressed="true" title="Выключить периодическую отправку в Сигму">
+      <span class="sigma-toggle-dot" aria-hidden="true"></span>
+      <span>Сигма: <b id="sigma-toggle-state">вкл.</b></span>
+    </button>
     <button class="placement-toggle" id="placement-toggle" type="button" aria-controls="floor-sidebar" aria-expanded="false">Разместить датчики</button>
     <a class="agent-download" href="start_agent.bat" download aria-label="Скачать агент для Windows">
       <span class="agent-download-icon" aria-hidden="true">↓</span>
@@ -60,6 +64,8 @@
         <h3>Разместить датчик</h3>
         <p>Выберите устройство, этаж и нажмите «Указать точку на плане».</p>
         <label for="floor-sensor">Датчик</label><select id="floor-sensor"><option value="">ожидание…</option></select>
+        <label for="floor-name">Имя датчика</label><input id="floor-name" type="text" maxlength="80" placeholder="Например, аудитория 3307">
+        <button type="button" class="floor-save floor-name-save" id="floor-name-save">Сохранить имя</button>
         <label for="floor-assignment">Этаж устройства</label><select id="floor-assignment"><option value="0">Цоколь</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
         <label for="floor-room">Кабинет или место</label><input id="floor-room" type="text" maxlength="60" placeholder="Например, аудитория 3307">
         <button type="button" class="floor-save" id="floor-save">Сохранить расположение</button>
@@ -81,12 +87,16 @@
   </section>
 
   <!-- ───────────── оповещения ───────────── -->
+  <section class="card alerts-card" id="forecast-card" hidden>
+    <div class="card-head"><h2>Возможное превышение CO₂</h2><span class="card-note">до 10 минут · с учётом звонков НГУ</span></div>
+    <div class="alerts" id="forecast-alerts" role="status" aria-live="polite"></div>
+  </section>
   <section class="card alerts-card" id="alerts-card" hidden>
     <div class="card-head">
       <h2>Оповещения CO₂</h2>
       <span class="card-note">выше 1400 ppm</span>
     </div>
-    <div class="alerts" id="alerts"></div>
+    <div class="alerts" id="alerts" role="status" aria-live="polite"></div>
   </section>
 
   <!-- ───────────── первый экран ───────────── -->
