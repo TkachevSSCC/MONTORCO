@@ -2,14 +2,26 @@
 (() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
+  const validFloor = (value) => value !== "" && value != null && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 5;
   const key = "montorco-floor-assignments";
   let assignments = {};
   try {
     const saved = JSON.parse(localStorage.getItem(key) || "{}");
-    if (saved && typeof saved === "object" && !Array.isArray(saved)) assignments = saved;
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      assignments = Object.fromEntries(Object.entries(saved).map(([id, assignment]) => [
+        id, { ...assignment, building: assignment.building || "education" },
+      ]));
+    }
   } catch { /* При недоступном хранилище можно работать до закрытия страницы. */ }
   let sensors = [];
   let floor = 1;
+  let building = "education";
+  try {
+    const savedBuilding = localStorage.getItem("montorco-building");
+    if (savedBuilding === "kpa") building = savedBuilding;
+    const savedFloor = Number(localStorage.getItem(`montorco-floor-${building}`));
+    if (validFloor(savedFloor)) floor = savedFloor;
+  } catch {}
   let placing = false;
   let zoom = 100;
   function selectView(view) {
@@ -44,15 +56,34 @@
       $("floor-plan").classList.remove("is-placing");
     }
   });
-  const plans = [
-    "/upload/iblock/9c7/NSU_Plan_Education_0_level.jpg",
-    "/upload/iblock/942/NSU_Plan_Education_1_level.jpg",
-    "/upload/iblock/e89/0mjdhn3sl8kpicqts022lk1vvn1hi8t1/NSU_Plan_Education_2_level.png",
-    "/upload/iblock/1f0/tirowyyi6kwsss0ogz7mj4uhah27fa9p/NSU_Plan_Education_3_level.png",
-    "/upload/iblock/2ee/diogikb3fzuyjbl5of9mz1ahlatnre4e/NSU_Plan_Education_4_level_%D1%84%D0%BE%D1%82%D0%BE%D1%88%D0%BE%D0%BF.png",
-    "/upload/iblock/311/NSU_Plan_Education_5_level.jpg",
-  ];
-  const validFloor = (value) => value !== "" && value != null && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 5;
+  const buildings = {
+    education: {
+      name: "учебный корпус №1",
+      slug: "Uchebniy-korpus-n1",
+      firstPage: 2237723,
+      plans: [
+        "/upload/iblock/9c7/NSU_Plan_Education_0_level.jpg",
+        "/upload/iblock/942/NSU_Plan_Education_1_level.jpg",
+        "/upload/iblock/e89/0mjdhn3sl8kpicqts022lk1vvn1hi8t1/NSU_Plan_Education_2_level.png",
+        "/upload/iblock/1f0/tirowyyi6kwsss0ogz7mj4uhah27fa9p/NSU_Plan_Education_3_level.png",
+        "/upload/iblock/2ee/diogikb3fzuyjbl5of9mz1ahlatnre4e/NSU_Plan_Education_4_level_%D1%84%D0%BE%D1%82%D0%BE%D1%88%D0%BE%D0%BF.png",
+        "/upload/iblock/311/NSU_Plan_Education_5_level.jpg",
+      ],
+    },
+    kpa: {
+      name: "КПА",
+      slug: "kpa",
+      firstPage: 4450719,
+      plans: [
+        "/upload/iblock/5cc/l5b8z70rw398nidcl2jsl7l70mcpmvnl/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%200.jpg",
+        "/upload/iblock/1ed/6zbgg77s1zt4t0eo8t1ksuuxxgsl552y/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%201.jpg",
+        "/upload/iblock/812/bjizuewmrzz4mqrsg3xjmcoyv181dpqc/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%202.jpg",
+        "/upload/iblock/add/ltuo8z1y9lockz1ymq5d6k5kvem0nwsl/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%203.jpg",
+        "/upload/iblock/f36/ip3cabrtg7m27c4bg28q054j3qj8eoh3/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%204.jpg",
+        "/upload/iblock/6b9/hdnl8p22rkyc5ktru8rsh11i357x1gjl/%D0%9F%D0%BB%D0%B0%D0%BD%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8%20%D0%9A%D0%9F%D0%90%20%D0%BF%D0%BE%D1%8D%D1%82%D0%B0%D0%B6%D0%BD%D1%8B%D0%B5%20-%205.jpg",
+      ],
+    },
+  };
   const hasPoint = (a) => Number.isFinite(a?.x) && Number.isFinite(a?.y) && a.x >= 0 && a.x <= 100 && a.y >= 0 && a.y <= 100;
   const quality = (s) => !s.online || !Number.isFinite(s.co2) ? "lost" : s.co2 >= 1400 ? "high" : s.co2 >= 800 ? "warm" : "fresh";
   const name = (s) => s.meta?.name || "CO₂ датчик";
@@ -61,26 +92,35 @@
     const id = $("floor-sensor").value;
     const sensor = sensors.find((item) => item.id === id);
     const assignment = assignments[id];
+    if (assignment && assignment.building !== building) {
+      building = assignment.building;
+      $("building-number").value = building;
+      floor = Number(assignment.floor);
+    }
     $("floor-name").value = sensor?.meta?.name || "";
     $("floor-assignment").value = validFloor(assignment?.floor) ? assignment.floor : floor;
     $("floor-room").value = assignment?.room || "";
   }
 
   function render() {
+    const buildingInfo = buildings[building];
     $("floor-label").textContent = floor === 0 ? "ЦОКОЛЬ" : String(floor).padStart(2, "0");
     const image = $("floor-image");
-    if (image.dataset.floor !== String(floor)) {
+    const planKey = `${building}:${floor}`;
+    if (image.dataset.plan !== planKey) {
       image.dataset.floor = floor;
+      image.dataset.plan = planKey;
       zoom = 100;
-      image.src = `https://www.nsu.ru${plans[floor]}`;
-      image.alt = `План: ${floor === 0 ? "цоколь" : `${floor} этаж`}, учебный корпус №1 НГУ`;
+      image.src = `https://www.nsu.ru${buildingInfo.plans[floor]}`;
+      image.alt = `План: ${floor === 0 ? "цоколь" : `${floor} этаж`}, ${buildingInfo.name}, НГУ`;
       $("floor-image-status").textContent = "Загрузка плана…";
     }
-    $("floor-source").href = `https://www.nsu.ru/n/university/maps/Uchebniy-korpus-n1/${2237723 + floor}/`;
+    $("floor-source").href = `https://www.nsu.ru/n/university/maps/${buildingInfo.slug}/${buildingInfo.firstPage + floor}/`;
     $("floor-number").value = floor;
     $("floor-down").disabled = floor === 0;
     $("floor-up").disabled = floor === 5;
-    const placed = sensors.filter((s) => Number(assignments[s.id]?.floor) === floor);
+    const placed = sensors.filter((s) => assignments[s.id]?.building === building
+      && Number(assignments[s.id]?.floor) === floor);
     $("floor-summary").textContent = `${placed.length} точек · ${placed.filter((s) => s.online).length} на связи`;
     $("floor-empty").hidden = placed.length > 0;
     const container = $("floor-points");
@@ -141,14 +181,28 @@
 
   function changeFloor(next) {
     if (validFloor(next)) floor = Number(next);
+    try { localStorage.setItem(`montorco-floor-${building}`, String(floor)); } catch {}
     placing = false;
     $("floor-plan").classList.remove("is-placing");
     render();
   }
+  $("building-number").addEventListener("change", (event) => {
+    building = event.target.value in buildings ? event.target.value : "education";
+    try { localStorage.setItem("montorco-building", building); } catch {}
+    floor = Number(localStorage.getItem(`montorco-floor-${building}`) || 1);
+    if (!validFloor(floor)) floor = 1;
+    placing = false;
+    $("floor-plan").classList.remove("is-placing");
+    const assignment = assignments[$("floor-sensor").value];
+    if (assignment?.building === building && validFloor(assignment.floor)) {
+      floor = Number(assignment.floor);
+    }
+    render();
+  });
   $("floor-down").addEventListener("click", () => changeFloor(floor - 1));
   $("floor-up").addEventListener("click", () => changeFloor(floor + 1));
   $("floor-number").addEventListener("change", (e) => changeFloor(e.target.value));
-  $("floor-sensor").addEventListener("change", () => { fillForm(); render(); });
+  $("floor-sensor").addEventListener("change", () => { fillForm(); $("building-number").value = building; render(); });
   $("floor-name-save").addEventListener("click", async () => {
     const id = $("floor-sensor").value;
     if (!id) {
@@ -199,7 +253,7 @@
       return;
     }
     floor = Number($("floor-assignment").value);
-    assignments[id] = { ...(Number(assignments[id]?.floor) === floor ? assignments[id] : {}), floor, room: $("floor-room").value.trim() };
+    assignments[id] = { ...(assignments[id]?.building === building && Number(assignments[id]?.floor) === floor ? assignments[id] : {}), floor, building, room: $("floor-room").value.trim() };
     persist();
   });
   $("floor-remove").addEventListener("click", () => {
@@ -248,18 +302,21 @@
     const id = $("floor-sensor").value;
     if (!id) return;
     const rect = $("floor-plan").getBoundingClientRect();
-    assignments[id] = { floor, room: $("floor-room").value.trim(),
+    assignments[id] = { floor, building, room: $("floor-room").value.trim(),
       x: Math.max(0, Math.min(100, (e.clientX - rect.left) / rect.width * 100)),
       y: Math.max(0, Math.min(100, (e.clientY - rect.top) / rect.height * 100)) };
     changeFloor(floor);
     persist();
   });
   fetch("api/sensors/locations").then((r) => r.json()).then((data) => {
-    assignments = { ...assignments, ...(data.locations || {}) };
+    assignments = Object.fromEntries(Object.entries(data.locations || {}).map(([id, assignment]) => [
+      id, { ...assignment, building: assignment.building || "education" },
+    ]));
     try { localStorage.setItem(key, JSON.stringify(assignments)); } catch {}
     render();
   }).catch(() => {}).then(() => fetch("api/state")).then((r) => r.json()).then(update).catch(() => {
     $("floor-summary").textContent = "Нет связи с сервером";
   });
+  $("building-number").value = building;
   render();
 })();

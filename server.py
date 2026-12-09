@@ -146,6 +146,11 @@ class HistoryStore:
             "sensor_id TEXT PRIMARY KEY, floor INTEGER NOT NULL, "
             "room TEXT NOT NULL DEFAULT '', x REAL, y REAL)"
         )
+        location_columns = {row[1] for row in self.db.execute("PRAGMA table_info(sensor_locations)")}
+        if "building" not in location_columns:
+            self.db.execute(
+                "ALTER TABLE sensor_locations ADD COLUMN building TEXT NOT NULL DEFAULT 'education'"
+            )
         self.db.commit()
         self.prune()
 
@@ -225,22 +230,24 @@ class HistoryStore:
     def sensor_locations(self) -> dict[str, dict]:
         with self.lock:
             rows = self.db.execute(
-                "SELECT sensor_id, floor, room, x, y FROM sensor_locations"
+                "SELECT sensor_id, floor, room, x, y, building FROM sensor_locations"
             ).fetchall()
         return {
-            row[0]: {"floor": row[1], "room": row[2], "x": row[3], "y": row[4]}
+            row[0]: {"floor": row[1], "room": row[2], "x": row[3], "y": row[4],
+                     "building": row[5]}
             for row in rows
         }
 
     def set_sensor_location(self, sensor_id: str, floor: int, room: str,
-                            x: float | None, y: float | None) -> None:
+                            x: float | None, y: float | None,
+                            building: str = "education") -> None:
         with self.lock:
             self.db.execute(
-                "INSERT INTO sensor_locations(sensor_id, floor, room, x, y) "
-                "VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO sensor_locations(sensor_id, floor, room, x, y, building) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(sensor_id) DO UPDATE SET floor=excluded.floor, "
-                "room=excluded.room, x=excluded.x, y=excluded.y",
-                (sensor_id, floor, room, x, y),
+                "room=excluded.room, x=excluded.x, y=excluded.y, building=excluded.building",
+                (sensor_id, floor, room, x, y, building),
             )
             self.db.commit()
 
@@ -743,6 +750,7 @@ class SensorRename(BaseModel):
 
 class SensorLocation(BaseModel):
     sensor_id: str = Field(min_length=1, max_length=512)
+    building: str = Field(default="education", pattern="^(education|kpa)$")
     floor: int = Field(ge=0, le=5)
     room: str = Field(default="", max_length=60)
     x: float | None = Field(default=None, ge=0, le=100)
@@ -1059,7 +1067,8 @@ def save_sensor_location(location: SensorLocation) -> dict:
     if not any(sensor["id"] == location.sensor_id for sensor in snapshot["sensors"]):
         raise HTTPException(status_code=404, detail="Датчик не найден")
     history_store.set_sensor_location(
-        location.sensor_id, location.floor, location.room.strip(), location.x, location.y
+        location.sensor_id, location.floor, location.room.strip(), location.x, location.y,
+        location.building,
     )
     return {"ok": True, "location": history_store.sensor_locations()[location.sensor_id]}
 
