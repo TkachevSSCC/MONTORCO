@@ -47,6 +47,8 @@ SCAN_EVERY = 4.0          # период поиска новых датчико�
 REMOTE_STALE_AFTER = 20.0
 REMOTE_VALUE_STALE_AFTER = 10 * 60.0
 SIGMA_CO2_THRESHOLD = 1400
+SIGMA_PERIODIC_INTERVAL_SECONDS = 60
+SIGMA_LOG_PATH = BASE_DIR / "sigma_events.log"
 
 # Конфигурация имеет значения по умолчанию, чтобы интеграция работала и при
 # запуске через systemd/uvicorn без предварительного `source SINSIG/env.sh`.
@@ -302,6 +304,31 @@ class SigmaReporter:
         self.above_threshold: set[str] = set()
         self.forecast_sent: set[str] = set()
         self.test_forecast_sent: set[str] = set()
+        self.log_lock = threading.Lock()
+
+    def _log_event(self, status: str, description: str, payload: dict,
+                   measured_at: float | None, error: str | None = None) -> None:
+        """Append a safe delivery record without storing credentials or tokens."""
+        record = {
+            "logged_at": datetime.now(timezone.utc).isoformat(),
+            "status": status,
+            "description": description,
+            "measured_at": self._timestamp(measured_at).isoformat(),
+            "event_type": payload.get("event_type", "sensor_reading"),
+            "sensor_id": payload.get("sensor_id"),
+            "sensor_name": payload.get("sensor_name"),
+            "co2": payload.get("co2"),
+            "temperature": payload.get("temperature"),
+        }
+        if error:
+            record["error"] = error
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        try:
+            with self.log_lock:
+                with SIGMA_LOG_PATH.open("a", encoding="utf-8") as log_file:
+                    log_file.write(line)
+        except OSError as exc:
+            print(f"SIGMA: could not write event log: {exc}", flush=True)
 
     @staticmethod
     def _timestamp(timestamp: float | None) -> datetime:
@@ -351,7 +378,9 @@ class SigmaReporter:
               measured_at: float | None) -> None:
         try:
             self.client.send_event(description, payload, self._timestamp(measured_at))
+            self._log_event("sent", description, payload, measured_at)
         except Exception as exc:
+            self._log_event("failed", description, payload, measured_at, str(exc))
             print(f"SIGMA: не удалось отправить событие: {exc}", flush=True)
 
     def send_current(self, readings: list[dict]) -> list[dict]:
@@ -1176,7 +1205,7 @@ def sigma_periodic_loop() -> None:
                 sigma_reporter.submit_periodic(current_sigma_readings(api_state()))
             except Exception as exc:
                 print(f"SIGMA: не удалось сформировать периодическую отправку: {exc}", flush=True)
-        time.sleep(5)
+        time.sleep(SIGMA_PERIODIC_INTERVAL_SECONDS)
 
 
 sigma_periodic_enabled = threading.Event()
@@ -1204,6 +1233,25 @@ def sigma_current() -> dict:
     readings = current_sigma_readings(api_state())
     sent = sigma_reporter.send_current(readings)
     return {"ok": True, "count": len(sent), "readings": sent}
+
+
+@app.get("/api/sigma/log")
+def sigma_log(limit: int = 100) -> dict:
+    """Return recent SIGMA delivery records for diagnostics."""
+    limit = max(1, min(limit, 1000))
+    if not SIGMA_LOG_PATH.exists():
+        return {"events": []}
+    try:
+        lines = SIGMA_LOG_PATH.read_text(encoding="utf-8").splitlines()[-limit:]
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not read SIGMA log: {exc}") from exc
+    events = []
+    for line in lines:
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return {"events": events}
 
 
 @app.get("/remote_agent.py")

@@ -9,12 +9,12 @@ if errorlevel 1 (
   exit /b 0
 )
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=[IO.Path]::GetFullPath((Join-Path $env:ProgramData 'MONTORCO-Agent')); Write-Host 'Останавливаю процессы агента...'; $escapedDir=[regex]::Escape($dir); $processes=@(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)remote_agent\.py' -and $_.CommandLine -match $escapedDir }); $ids=@($processes | ForEach-Object { [int]$_.ProcessId }); foreach($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700; if(Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -Confirm:$false; Write-Host 'Удалена задача автозапуска.' }; if(Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force; Write-Host 'Удалена папка агента.' }; Write-Host 'Удаление завершено.'"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $dir=[IO.Path]::GetFullPath((Join-Path $env:ProgramData 'MONTORCO-Agent')); Write-Host 'Stopping agent processes...'; $escapedDir=[regex]::Escape($dir); $processes=@(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)remote_agent\.py' -and $_.CommandLine -match $escapedDir }); $ids=@($processes | ForEach-Object { [int]$_.ProcessId }); foreach($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700; if(Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -Confirm:$false; Write-Host 'Removed the startup task.' }; if(Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force; Write-Host 'Removed the agent folder.' }; Write-Host 'Uninstallation complete.'"
 if errorlevel 1 (
-  echo Не удалось завершить удаление.
+  echo Uninstallation failed.
   pause
   exit /b 1
 )
 
-echo Удаление агента завершено.
+echo Agent uninstallation complete.
 pause

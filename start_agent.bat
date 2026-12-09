@@ -7,7 +7,7 @@ set "DIR=%ProgramData%\MONTORCO-Agent"
 set "LOG=%ProgramData%\MONTORCO-Agent\agent.log"
 set "PYTHON="
 
-rem The agent is installed as a SYSTEM task and needs administrator rights.
+rem The agent is registered for all Windows users and needs administrator rights.
 fltmc >nul 2>nul
 if errorlevel 1 (
   echo Requesting administrator rights...
@@ -24,6 +24,7 @@ if errorlevel 1 goto :setup_error
 echo MONTORCO agent setup >"%LOG%"
 
 echo [1/5] Checking Python 3...
+echo [1/5] Checking Python 3...>>"%LOG%"
 where py >nul 2>nul
 if not errorlevel 1 (
   py -3 --version >>"%LOG%" 2>&1
@@ -40,29 +41,57 @@ if not defined PYTHON call :install_python
 if not defined PYTHON goto :setup_error
 
 echo [2/5] Downloading agent...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$task=Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue; if ($task) { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }" >>"%LOG%" 2>&1
-if errorlevel 1 goto :setup_error
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest '%BASE%/remote_agent.py' -OutFile '%DIR%\remote_agent.py' -TimeoutSec 30" >>"%LOG%" 2>&1
-if errorlevel 1 goto :setup_error
+echo [2/5] Downloading agent...>>"%LOG%"
+echo [2a/5] Downloading remote_agent.py from %BASE%...>>"%LOG%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing '%BASE%/remote_agent.py' -OutFile '%DIR%\remote_agent.py' -TimeoutSec 30; if (!(Test-Path -LiteralPath '%DIR%\remote_agent.py') -or (Get-Item -LiteralPath '%DIR%\remote_agent.py').Length -eq 0) { throw 'Downloaded agent file is missing or empty' }" >>"%LOG%" 2>&1
+if errorlevel 1 (
+  echo Could not download remote_agent.py. Check your connection and the log: "%LOG%"
+  goto :setup_error
+)
 
 echo [3/5] Preparing Python environment...
+echo [3/5] Preparing Python environment...>>"%LOG%"
 if not exist ".venv\Scripts\python.exe" (
   %PYTHON% -m venv .venv >>"%LOG%" 2>&1
   if errorlevel 1 goto :setup_error
 )
 
 echo [4/5] Installing USB support (may take a minute)...
+echo [4/5] Installing USB support...>>"%LOG%"
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check hidapi >>"%LOG%" 2>&1
 if errorlevel 1 goto :setup_error
 
+echo Checking connected sensor readings...
+echo Checking connected sensor readings...>>"%LOG%"
+".venv\Scripts\python.exe" remote_agent.py --show-readings 20 >>"%LOG%" 2>&1
+set "SENSOR_CHECK_RESULT=%ERRORLEVEL%"
+type "%LOG%"
+if not "%SENSOR_CHECK_RESULT%"=="0" (
+  echo Sensor check failed. See the output above and "%LOG%".
+  goto :setup_error
+)
+
 echo [5/6] Registering agent to start with Windows...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $python=Join-Path '%DIR%' '.venv\Scripts\pythonw.exe'; $agent=Join-Path '%DIR%' 'remote_agent.py'; $action=New-ScheduledTaskAction -Execute $python -Argument ('"' + $agent + '" --url %BASE%'); $trigger=New-ScheduledTaskTrigger -AtStartup; $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Runs the MONTORCO CO2 sensor agent for all Windows users.' -Force | Out-Null"
+echo [5/6] Registering agent to start with Windows...>>"%LOG%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $python=Join-Path '%DIR%' '.venv\Scripts\pythonw.exe'; $agent=Join-Path '%DIR%' 'remote_agent.py'; $command='"' + $python + '" "' + $agent + '" --url %BASE%'; $key='HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'; Set-ItemProperty -LiteralPath $key -Name 'MONTORCO CO2 Agent' -Value $command; if (Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName 'MONTORCO CO2 Agent' -Confirm:$false }; Write-Output 'Agent registered to start for every Windows user at sign-in.'"
 if errorlevel 1 goto :setup_error
 
+echo Configuring power settings for continuous USB readings...
+echo Configuring power settings for continuous USB readings...>>"%LOG%"
+powercfg /change standby-timeout-ac 0 >>"%LOG%" 2>&1
+powercfg /setacvalueindex SCHEME_CURRENT SUB_USB USBSELECTIVE 0 >>"%LOG%" 2>&1
+powercfg /setactive SCHEME_CURRENT >>"%LOG%" 2>&1
+if errorlevel 1 (
+  echo Could not configure power settings. Check the log: "%LOG%"
+  goto :setup_error
+)
+
 echo [6/6] Starting agent in background...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent'; if ($task.State -eq 'Running') { exit 0 }; Start-ScheduledTask -InputObject $task; Start-Sleep -Seconds 2; if ((Get-ScheduledTask -TaskName 'MONTORCO CO2 Agent').State -ne 'Running') { exit 1 }"
+echo [6/6] Starting agent in background...>>"%LOG%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $python=Join-Path '%DIR%' '.venv\Scripts\pythonw.exe'; $agent=Join-Path '%DIR%' 'remote_agent.py'; $running=Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $python -and $_.CommandLine -match [regex]::Escape($agent) }; if ($running) { Write-Output ('Agent is already running as process ' + $running[0].ProcessId) } else { $process=Start-Process -FilePath $python -ArgumentList @('"' + $agent + '"', '--url', '%BASE%') -WorkingDirectory '%DIR%' -PassThru; Start-Sleep -Seconds 2; $process.Refresh(); if ($process.HasExited) { throw ('Agent exited immediately with code ' + $process.ExitCode) }; Write-Output ('Started agent process ' + $process.Id) }"
 if errorlevel 1 goto :setup_error
-echo Agent started hidden. It will start automatically with Windows for all users.
+echo Agent started in the current user session. It will start automatically when any user signs in.
+echo Agent started in the current user session.>>"%LOG%"
 timeout /t 3 /nobreak >nul
 exit /b 0
 
