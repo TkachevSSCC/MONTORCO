@@ -84,6 +84,37 @@
       <span class="card-note" id="sensors-note">поиск устройств…</span>
     </div>
     <div class="sensors" id="sensors"></div>
+    <section class="card gauge-card" aria-labelledby="gauge-title">
+      <div class="card-head">
+        <h2 id="gauge-title">Шкала качества воздуха</h2>
+        <span class="card-note" id="gauge-note">—</span>
+      </div>
+      <div class="gauge">
+        <div class="gauge-track">
+          <div class="gauge-band band-excellent" style="flex:2"></div>
+          <div class="gauge-band band-good" style="flex:2"></div>
+          <div class="gauge-band band-moderate" style="flex:2"></div>
+          <div class="gauge-band band-poor" style="flex:4"></div>
+          <div class="gauge-band band-bad" style="flex:6"></div>
+          <div class="gauge-marker" id="gauge-marker" hidden></div>
+        </div>
+        <div class="gauge-scale">
+          <span style="left:0%">400</span>
+          <span style="left:12.5%">600</span>
+          <span style="left:25%">800</span>
+          <span style="left:37.5%">1000</span>
+          <span style="left:62.5%">1400</span>
+          <span style="left:100%">2000+</span>
+        </div>
+        <div class="gauge-legend">
+          <span class="lg lg-excellent">отлично</span>
+          <span class="lg lg-good">хорошо</span>
+          <span class="lg lg-moderate">приемлемо</span>
+          <span class="lg lg-poor">душно</span>
+          <span class="lg lg-bad">плохо</span>
+        </div>
+      </div>
+    </section>
   </section>
 
   <!-- ───────────── оповещения ───────────── -->
@@ -181,39 +212,6 @@
       </ul>
     </section>
   </div>
-
-  <!-- ───────────── шкала качества воздуха ───────────── -->
-  <section class="card gauge-card">
-    <div class="card-head">
-      <h2>Шкала качества воздуха</h2>
-      <span class="card-note" id="gauge-note">—</span>
-    </div>
-    <div class="gauge">
-      <div class="gauge-track">
-        <div class="gauge-band band-excellent" style="flex:2"></div>
-        <div class="gauge-band band-good" style="flex:2"></div>
-        <div class="gauge-band band-moderate" style="flex:2"></div>
-        <div class="gauge-band band-poor" style="flex:4"></div>
-        <div class="gauge-band band-bad" style="flex:6"></div>
-        <div class="gauge-marker" id="gauge-marker" hidden></div>
-      </div>
-      <div class="gauge-scale">
-        <span style="left:0%">400</span>
-        <span style="left:12.5%">600</span>
-        <span style="left:25%">800</span>
-        <span style="left:37.5%">1000</span>
-        <span style="left:62.5%">1400</span>
-        <span style="left:100%">2000+</span>
-      </div>
-      <div class="gauge-legend">
-        <span class="lg lg-excellent">отлично</span>
-        <span class="lg lg-good">хорошо</span>
-        <span class="lg lg-moderate">приемлемо</span>
-        <span class="lg lg-poor">душно</span>
-        <span class="lg lg-bad">плохо</span>
-      </div>
-    </div>
-  </section>
 
 </main>
 
