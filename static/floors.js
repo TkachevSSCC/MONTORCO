@@ -167,8 +167,8 @@
     if (select.dataset.signature !== signature) {
       select.dataset.signature = signature;
       select.replaceChildren();
+      select.add(new Option("Выберите датчик", ""));
       for (const sensor of sensors) select.add(new Option(name(sensor), sensor.id));
-      if (!sensors.length) select.add(new Option("Датчики не найдены", ""));
       if (sensors.some((s) => s.id === previous)) select.value = previous;
       fillForm();
     }
@@ -176,6 +176,8 @@
     $("floor-name-save").disabled = !sensors.length;
     $("floor-remove").disabled = !sensors.length;
     $("floor-place").disabled = !sensors.length;
+    $("test-critical-alert").disabled = !select.value;
+    $("test-forecast-alert").disabled = !select.value;
     render();
   }
 
@@ -202,7 +204,13 @@
   $("floor-down").addEventListener("click", () => changeFloor(floor - 1));
   $("floor-up").addEventListener("click", () => changeFloor(floor + 1));
   $("floor-number").addEventListener("change", (e) => changeFloor(e.target.value));
-  $("floor-sensor").addEventListener("change", () => { fillForm(); $("building-number").value = building; render(); });
+  $("floor-sensor").addEventListener("change", () => {
+    fillForm();
+    $("building-number").value = building;
+    $("test-critical-alert").disabled = !$("floor-sensor").value;
+    $("test-forecast-alert").disabled = !$("floor-sensor").value;
+    render();
+  });
   $("floor-name-save").addEventListener("click", async () => {
     const id = $("floor-sensor").value;
     if (!id) {
@@ -266,6 +274,79 @@
       .catch(() => { $("floor-feedback").textContent = "Не удалось удалить расположение на сервере"; });
     render();
     fillForm();
+  });
+  async function testAlert(action) {
+    const id = $("floor-sensor").value;
+    if (!id) {
+      $("floor-feedback").textContent = "Сначала выберите датчик";
+      return;
+    }
+    const button = action === "critical" ? $("test-critical-alert") : $("test-forecast-alert");
+    button.disabled = true;
+    $("floor-feedback").textContent = "Отправка тестового уведомления…";
+    try {
+      const response = await fetch("api/sensors/test-alert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sensor_id: id, action }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "test alert failed");
+      $("floor-feedback").textContent = result.message;
+    } catch (error) {
+      $("floor-feedback").textContent = error.message || "Не удалось отправить тестовое уведомление";
+    } finally {
+      button.disabled = false;
+    }
+  }
+  $("test-critical-alert").addEventListener("click", () => testAlert("critical"));
+  $("test-forecast-alert").addEventListener("click", () => testAlert("forecast"));
+  const eventHistory = $("event-history");
+  const eventHistoryToggle = $("event-history-toggle");
+  eventHistoryToggle.addEventListener("click", async () => {
+    eventHistory.hidden = !eventHistory.hidden;
+    eventHistoryToggle.setAttribute("aria-expanded", String(!eventHistory.hidden));
+    if (eventHistory.hidden) return;
+    const status = $("event-history-status");
+    const list = $("event-history-list");
+    status.textContent = "Загрузка истории…";
+    list.replaceChildren();
+    try {
+      const response = await fetch("api/sigma/log?limit=100", { cache: "no-store" });
+      if (!response.ok) throw new Error("Не удалось загрузить историю событий");
+      const data = await response.json();
+      const relevantTypes = new Set([
+        "co2_threshold_exceeded",
+        "co2_threshold_predicted",
+        "co2_threshold_predicted_test",
+      ]);
+      const events = [...(data.events || [])]
+        .filter((event) => relevantTypes.has(event.event_type || event.payload?.event_type))
+        .reverse();
+      if (!events.length) {
+        status.textContent = "Событий пока нет";
+        return;
+      }
+      status.textContent = `Последние ${events.length} событий`;
+      for (const event of events) {
+        const item = document.createElement("li");
+        const title = document.createElement("b");
+        const time = event.logged_at ? new Date(event.logged_at).toLocaleString("ru-RU") : "Время неизвестно";
+        title.textContent = `${event.status === "sent" ? "Отправлено" : "Ошибка отправки"} · ${time}`;
+        const description = document.createElement("span");
+        description.textContent = event.description || event.payload?.event_type || "Событие";
+        item.append(title, description);
+        const detail = event.error || event.message || event.payload?.message;
+        if (detail) {
+          const message = document.createElement("span");
+          message.textContent = detail;
+          item.append(message);
+        }
+        list.append(item);
+      }
+    } catch (error) {
+      status.textContent = error.message || "Не удалось загрузить историю событий";
+    }
   });
   window.addEventListener("montorco:state", (event) => update(event.detail));
   $("floor-image").addEventListener("load", () => {

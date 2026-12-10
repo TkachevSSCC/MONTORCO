@@ -326,6 +326,8 @@ class SigmaReporter:
             "sensor_name": payload.get("sensor_name"),
             "co2": payload.get("co2"),
             "temperature": payload.get("temperature"),
+            "message": payload.get("message"),
+            "test": payload.get("test", False),
         }
         if error:
             record["error"] = error
@@ -382,13 +384,15 @@ class SigmaReporter:
             )
 
     def _send(self, description: str, payload: dict,
-              measured_at: float | None) -> None:
+              measured_at: float | None) -> bool:
         try:
             self.client.send_event(description, payload, self._timestamp(measured_at))
             self._log_event("sent", description, payload, measured_at)
+            return True
         except Exception as exc:
             self._log_event("failed", description, payload, measured_at, str(exc))
             print(f"SIGMA: не удалось отправить событие: {exc}", flush=True)
+            return False
 
     def send_current(self, readings: list[dict]) -> list[dict]:
         futures = []
@@ -761,6 +765,11 @@ class SigmaPeriodicSetting(BaseModel):
     enabled: bool
 
 
+class SensorTestAlert(BaseModel):
+    sensor_id: str = Field(min_length=1, max_length=512)
+    action: str = Field(pattern="^(critical|forecast)$")
+
+
 remote_readings: dict[str, dict] = {}
 remote_lock = threading.Lock()
 
@@ -1054,6 +1063,70 @@ def rename_sensor(rename: SensorRename) -> dict:
         raise HTTPException(status_code=404, detail="Датчик не найден")
     history_store.set_sensor_name(rename.sensor_id, name)
     return {"ok": True, "name": name}
+
+
+@app.post("/api/sensors/test-alert")
+def test_sensor_alert(test: SensorTestAlert) -> dict:
+    snapshot = api_state()
+    sensor = next((item for item in snapshot["sensors"] if item["id"] == test.sensor_id), None)
+    if sensor is None:
+        raise HTTPException(status_code=404, detail="Датчик не найден")
+
+    now = time.time()
+    sensor_name = sensor["meta"].get("name") or sensor["id"]
+    location = history_store.sensor_locations().get(sensor["id"])
+    if test.action == "critical":
+        co2 = max(SIGMA_CO2_THRESHOLD + 100, sensor.get("co2") or 0)
+        payload = sigma_reporter._payload(sensor["id"], sensor_name, co2, sensor.get("temp"), now, location)
+        payload.update({
+            "event_type": "co2_threshold_exceeded",
+            "severity": "warning",
+            "threshold": SIGMA_CO2_THRESHOLD,
+            "unit": "ppm",
+            "test": True,
+            "message": f"Тест: {sensor_name}: CO₂ {co2} ppm превышает критический порог {SIGMA_CO2_THRESHOLD} ppm.",
+        })
+        sent = sigma_reporter.executor.submit(
+            sigma_reporter._send, "Тестовое превышение критического уровня", payload, now,
+        ).result()
+        if not sent:
+            raise HTTPException(status_code=502, detail="Не удалось отправить событие в Сигму; причина записана в истории событий")
+        return {"ok": True, "message": "Тестовое превышение критического уровня отправлено"}
+
+    co2 = min(SIGMA_CO2_THRESHOLD - 100, sensor.get("co2") or SIGMA_CO2_THRESHOLD - 300)
+    event = {
+        "event_type": "co2_threshold_predicted_test",
+        "severity": "warning",
+        "sensor_id": sensor["id"],
+        "sensor_name": sensor_name,
+        "co2": co2,
+        "threshold": SIGMA_CO2_THRESHOLD,
+        "unit": "ppm",
+        "growth_ppm_per_minute": 20.0,
+        "minutes_to_threshold": 5.0,
+        "predicted_at": now + 300,
+        "measured_at": now,
+        "trend_fit": 0.99,
+        "location": location,
+        "message": "Тестовый прогноз: CO₂ может превысить критический порог в ближайшие 5 минут.",
+    }
+    payload = {
+        key: event[key] for key in (
+            "event_type", "severity", "sensor_id", "sensor_name", "co2", "threshold", "unit",
+            "growth_ppm_per_minute", "minutes_to_threshold", "trend_fit", "location", "message",
+        )
+    }
+    payload.update({
+        "predicted_at": sigma_reporter._timestamp(event["predicted_at"]).isoformat(),
+        "measured_at": sigma_reporter._timestamp(event["measured_at"]).isoformat(),
+        "test": True,
+    })
+    sent = sigma_reporter.executor.submit(
+        sigma_reporter._send, "Тестовое прогнозное превышение CO₂", payload, now,
+    ).result()
+    if not sent:
+        raise HTTPException(status_code=502, detail="Не удалось отправить событие в Сигму; причина записана в истории событий")
+    return {"ok": True, "message": "Тестовое прогнозное превышение отправлено"}
 
 
 @app.get("/api/sensors/locations")

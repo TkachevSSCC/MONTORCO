@@ -406,10 +406,6 @@
   // ───────────────────────── список датчиков ─────────────────────────
   function renderSensors() {
     const sensors = state?.sensors || [];
-    const measured = sensors.filter((sensor) => sensor.online && Number.isFinite(sensor.co2));
-    const co2Values = measured.map((sensor) => sensor.co2);
-    const minCo2 = co2Values.length > 1 ? Math.min(...co2Values) : null;
-    const maxCo2 = co2Values.length > 1 ? Math.max(...co2Values) : null;
     el.sensors.textContent = "";
 
     if (!sensors.length) {
@@ -436,8 +432,6 @@
       card.setAttribute("aria-label", `Показать график датчика ${sensorName(s)}`);
       card.setAttribute("aria-pressed", String(s.id === selectedSensorId));
       if (s.id === selectedSensorId) card.classList.add("sensor-selected");
-      if (s.online && minCo2 !== maxCo2 && s.co2 === maxCo2) card.classList.add("sensor-highest");
-      if (s.online && minCo2 !== maxCo2 && s.co2 === minCo2) card.classList.add("sensor-lowest");
       const selectSensor = () => {
         if (selectedSensorId !== s.id) {
           selectedSensorId = s.id;

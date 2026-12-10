@@ -69,10 +69,20 @@
         <button type="button" class="floor-save floor-name-save" id="floor-name-save">Сохранить имя</button>
         <label for="floor-assignment">Этаж устройства</label><select id="floor-assignment"><option value="0">Цоколь</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
         <label for="floor-room">Кабинет или место</label><input id="floor-room" type="text" maxlength="60" placeholder="Например, аудитория 3307">
-        <button type="button" class="floor-save" id="floor-save">Сохранить расположение</button>
-        <button type="button" class="floor-remove" id="floor-place">Указать точку на плане</button>
-        <button type="button" class="floor-remove" id="floor-remove">Убрать со схемы</button>
-        <p id="floor-feedback" role="status"></p>
+         <button type="button" class="floor-save" id="floor-save">Сохранить расположение</button>
+         <button type="button" class="floor-remove" id="floor-place">Указать точку на плане</button>
+         <button type="button" class="floor-remove" id="floor-remove">Убрать со схемы</button>
+         <div class="floor-test-actions" aria-label="Тестовые действия">
+           <p>Тестовые уведомления</p>
+           <button type="button" class="floor-remove" id="test-critical-alert">Превышение критического уровня</button>
+           <button type="button" class="floor-remove" id="test-forecast-alert">Прогнозное превышение</button>
+           <button type="button" class="floor-remove" id="event-history-toggle" aria-expanded="false" aria-controls="event-history">История событий</button>
+           <div class="event-history" id="event-history" hidden>
+             <p id="event-history-status" role="status"></p>
+             <ol id="event-history-list"></ol>
+           </div>
+         </div>
+         <p id="floor-feedback" role="status"></p>
          <p class="floor-local-note">Назначения и точки сохраняются на сервере. Планы: © НГУ. Место датчика указывается вручную.</p>
       </aside>
     </div>
